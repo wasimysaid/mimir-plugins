@@ -22,6 +22,16 @@ runs on Windows, macOS and Linux with a compatible Mimir host.
 
 ### Laplus
 
+Choose matching versions, not just the newest ZIP:
+
+| Laplus client | Mimir host | Bridge |
+| --- | --- | --- |
+| 0.1.16 | 0.2.4–0.2.7 (ABI 4) | 0.2.1 (protocol 1) |
+| Session-skills PR/build | 0.2.8 (ABI 5) | 0.3.0 (protocol 2) |
+
+Update all three together. Bridge 0.3.0 is a prerelease for the session-skills
+client, not an update for Laplus 0.1.16.
+
 Use a Laplus build containing the Mimir provider. In **Settings → Providers →
 Add provider → Mimir**, select your installed Mimir executable, keep the command
 `/org.mimir.bridge:serve`, and enable the provider. Authenticate models in Mimir,
