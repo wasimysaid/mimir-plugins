@@ -10,7 +10,7 @@ runs on Windows, macOS and Linux with a compatible Mimir host.
 
 1. [Install or update Mimir](https://github.com/wasimysaid/mimir-shim#install-mimir).
 2. Download the bridge ZIP and `SHA256SUMS` from the
-   [latest release](https://github.com/wasimysaid/mimir-plugins/releases/latest).
+   [releases page](https://github.com/wasimysaid/mimir-plugins/releases).
    Check the release's required Mimir version and verify the ZIP's SHA-256 hash
    (`sha256sum`, `shasum -a 256`, or PowerShell `Get-FileHash`).
 3. Extract the ZIP into a directory named `bridge`, then run:
