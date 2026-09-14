@@ -1,0 +1,6 @@
+manifest_version = 1
+id = "example.native-provider"
+version = "0.0.0"
+artifact = "plugin.wasm"
+lifetime = "runtime"
+frontends = ["tui", "headless"]

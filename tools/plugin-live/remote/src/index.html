@@ -1,0 +1,761 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  /><title>Mimir · Remote</title>
+  <style>
+    :root {
+      font:
+        15px/1.5 system-ui,
+        sans-serif;
+      color: #e7e7e9;
+      background: #161719;
+      color-scheme: dark;
+    }
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+    }
+    button,
+    input,
+    select,
+    textarea {
+      font: inherit;
+      color: inherit;
+      background: #24262b;
+      border: 1px solid #454750;
+      border-radius: 7px;
+      padding: 9px 12px;
+    }
+    button {
+      cursor: pointer;
+    }
+    button:hover {
+      background: #30343b;
+    }
+    button:disabled {
+      opacity: 0.45;
+      cursor: default;
+    }
+    button.primary {
+      background: #90b8a4;
+      color: #102019;
+      border-color: #90b8a4;
+    }
+    header {
+      padding: 20px 28px;
+      border-bottom: 1px solid #33363d;
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+    h1 {
+      font-size: 19px;
+      margin: 0;
+      letter-spacing: 0.02em;
+    }
+    header span {
+      color: #a3a7b0;
+      font-size: 13px;
+    }
+    .layout {
+      display: grid;
+      grid-template-columns: 280px minmax(0, 1fr);
+      min-height: calc(100vh - 70px);
+    }
+    aside {
+      padding: 22px;
+      border-right: 1px solid #33363d;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    label {
+      display: block;
+      font-size: 12px;
+      color: #b0b4be;
+      margin-bottom: 5px;
+    }
+    input,
+    textarea {
+      width: 100%;
+    }
+    aside h2 {
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.1em;
+      color: #a3a7b0;
+      margin: 20px 0 0;
+    }
+    .threads {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .threads button {
+      text-align: left;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .threads .selected {
+      border-color: #90b8a4;
+      background: #28372f;
+    }
+    main {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      max-height: calc(100vh - 70px);
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 9px;
+      padding: 16px 24px;
+      border-bottom: 1px solid #33363d;
+    }
+    .toolbar > div {
+      min-width: 90px;
+      flex: 1;
+    }
+    .toolbar select {
+      width: 100%;
+    }
+    .conversation {
+      padding: 24px;
+      overflow: auto;
+      flex: 1;
+      min-height: 220px;
+    }
+    .empty {
+      max-width: 420px;
+      margin: 9vh auto;
+      color: #a3a7b0;
+    }
+    .empty h2 {
+      font-size: 22px;
+      color: #e7e7e9;
+    }
+    .message {
+      max-width: 850px;
+      margin: 0 auto 20px;
+    }
+    .message .role {
+      color: #90b8a4;
+      font-size: 12px;
+      font-weight: 650;
+      margin-bottom: 6px;
+      text-transform: uppercase;
+      letter-spacing: 0.07em;
+    }
+    .message pre {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      font: inherit;
+      margin: 0;
+    }
+    .message.user {
+      background: #25282d;
+      padding: 14px 17px;
+      border-radius: 10px;
+    }
+    .message.tool {
+      color: #b4b8c2;
+      border-left: 2px solid #4e5659;
+      padding-left: 14px;
+      font-size: 13px;
+    }
+    .composer {
+      padding: 18px 24px 24px;
+      border-top: 1px solid #33363d;
+    }
+    .composer textarea {
+      resize: vertical;
+      min-height: 90px;
+    }
+    .actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 10px;
+      flex-wrap: wrap;
+    }
+    .actions .status {
+      flex: 1;
+      color: #a3a7b0;
+      font-size: 13px;
+    }
+    .error {
+      color: #ffb6ad;
+      min-height: 20px;
+      margin-top: 6px;
+    }
+    #question {
+      padding: 18px;
+      background: #27302c;
+      border: 1px solid #587864;
+      border-radius: 10px;
+      margin: 0 auto 20px;
+      max-width: 850px;
+    }
+    #question p {
+      margin: 0 0 10px;
+    }
+    #question button {
+      margin-right: 8px;
+      margin-bottom: 8px;
+    }
+    #workspace-toggle { display: none; }
+    @media (max-width: 720px) {
+      body { height: 100dvh; display: flex; flex-direction: column; }
+      header { flex: none; }
+      #workspace-toggle { display: block; margin-left: auto; }
+      header span { display: none; }
+      body:not(.workspace-open) aside,
+      body:not(.workspace-open) .toolbar { display: none; }
+
+      .layout {
+        grid-template-columns: 1fr;
+        grid-template-rows: auto minmax(0, 1fr);
+        min-height: 0;
+        flex: 1;
+      }
+      body:not(.workspace-open) .layout { grid-template-rows: minmax(0, 1fr); }
+      aside {
+        border-right: 0;
+        border-bottom: 1px solid #33363d;
+        padding: 16px;
+        display: grid;
+        grid-template-columns: 1fr auto;
+        gap: 8px;
+      }
+      aside h2 {
+        display: none;
+      }
+      .threads {
+        grid-column: 1/-1;
+        flex-direction: row;
+        overflow: auto;
+      }
+      .threads button {
+        max-width: 210px;
+        flex-shrink: 0;
+      }
+      main {
+        max-height: none;
+        min-height: 0;
+      }
+      .conversation {
+        min-height: 0;
+        padding: 18px;
+      }
+      .toolbar,
+      .composer {
+        padding: 10px 16px;
+      }
+      .composer textarea { min-height: 64px; height: 64px; }
+      header {
+        padding: 16px;
+      }
+      .folder {
+        grid-column: 1/-1;
+      }
+      .toolbar > div {
+        min-width: 120px;
+      }
+    }
+  </style>
+  <header>
+    <h1>Mimir</h1>
+    <span>Remote · local plugin</span>
+    <button id="workspace-toggle" aria-expanded="false">Workspace</button>
+  </header>
+  <div class="layout">
+    <aside>
+      <div class="folder">
+        <label for="cwd">Working folder</label
+        ><input id="cwd" placeholder="/path/to/project" autocomplete="off" />
+      </div>
+      <button id="refresh">Load threads</button
+      ><button id="create" class="primary">New thread</button>
+      <h2>Threads</h2>
+      <div id="threads" class="threads"></div>
+    </aside>
+    <main>
+      <div class="toolbar">
+        <div>
+          <label for="provider">Provider</label
+          ><select id="provider"></select>
+        </div>
+        <div>
+          <label for="model">Model</label
+          ><select id="model"></select>
+        </div>
+        <div>
+          <label for="reasoning">Reasoning</label
+          ><select id="reasoning"></select>
+        </div>
+        <div>
+          <label for="mode">Mode</label
+          ><select id="mode">
+            <option value="build">Build</option>
+            <option value="plan">Plan</option>
+          </select>
+        </div>
+      </div>
+      <details
+        id="plan"
+        hidden
+        style="
+          margin: 12px 24px;
+          padding: 12px;
+          border: 1px solid var(--border);
+          border-radius: 6px;
+        "
+      >
+        <summary id="plan-title"></summary>
+        <pre
+          id="plan-body"
+          style="
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+            max-height: 40vh;
+            overflow: auto;
+          "
+        ></pre>
+        <div id="plan-actions">
+          <button id="implement-plan">Implement</button>
+          <button id="save-plan">Save and stop</button>
+        </div>
+      </details>
+      <details
+        id="notice"
+        hidden
+        style="
+          margin: 12px 24px;
+          padding: 12px;
+          border: 1px solid var(--border);
+          border-radius: 6px;
+        "
+      >
+        <summary id="notice-title"></summary>
+        <pre
+          id="notice-body"
+          style="
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+            max-height: 40vh;
+            overflow: auto;
+          "
+        ></pre>
+      </details>
+      <div id="conversation" class="conversation">
+        <div class="empty">
+          <h2>A workspace for your next task.</h2>
+          <p>
+            Choose a project folder, then create a thread or reopen a saved
+            conversation.
+          </p>
+        </div>
+      </div>
+      <div class="composer">
+        <div id="question" hidden></div>
+        <textarea
+          id="prompt"
+          aria-label="Message"
+          placeholder="Describe a task or ask a follow-up…"
+        ></textarea>
+        <div class="actions">
+          <span id="status" class="status">No thread selected</span
+          ><button id="cancel" disabled>Stop</button
+          ><button id="steer" disabled>Steer</button
+          ><button id="send" class="primary" disabled>Send</button>
+        </div>
+        <div id="error" class="error" role="alert"></div>
+      </div>
+    </main>
+  </div>
+  <script>
+    const $ = (id) => document.getElementById(id);
+    let catalog = [],
+      current = null,
+      stream = null,
+      busy = false,
+      liveText = null;
+    async function api(action) {
+      $("error").textContent = "";
+      const response = await fetch("/api", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(action),
+      });
+      const data = await response.json();
+      if (!response.ok) throw Error(data.error || "Request failed");
+      return data;
+    }
+    function run(fn) {
+      return async (...args) => {
+        const button = args[0]?.currentTarget;
+        const disable = button instanceof HTMLButtonElement;
+        if (disable) button.disabled = true;
+        try {
+          await fn(...args);
+        } catch (error) {
+          $("error").textContent = error.message;
+        } finally {
+          if (disable) {
+            if (button.isConnected) button.disabled = false;
+            active(busy);
+          }
+        }
+      };
+    }
+    function options(id, items, selected) {
+      $(id).replaceChildren(
+        ...items.map((item) => {
+          const option = document.createElement("option");
+          option.value = item.id;
+          option.textContent = item.name || item.id;
+          return option;
+        }),
+      );
+      if (selected) $(id).value = selected;
+    }
+    function models(selected) {
+      const provider = catalog.find((item) => item.id === $("provider").value);
+      options("model", provider?.models || [], selected);
+      reasoning();
+    }
+    function reasoning(selected) {
+      const model = catalog
+        .find((item) => item.id === $("provider").value)
+        ?.models.find((item) => item.id === $("model").value);
+      options(
+        "reasoning",
+        (model?.reasoning_levels || ["off"]).map((id) => ({ id })),
+        selected,
+      );
+    }
+    function selection() {
+      return {
+        provider: $("provider").value,
+        model: $("model").value,
+        reasoning: $("reasoning").value,
+        mode: $("mode").value,
+      };
+    }
+    function active(value) {
+      busy = value;
+      $("send").disabled = !current;
+      $("implement-plan").disabled = !current || busy;
+      $("save-plan").disabled = !current || busy;
+      $("steer").disabled = !current || !busy;
+      $("cancel").disabled = !current || !busy;
+      $("send").textContent = busy ? "Queue follow-up" : "Send";
+      $("status").textContent = busy
+        ? "Working…"
+        : current
+          ? "Ready"
+          : "No thread selected";
+    }
+    function message(role, text) {
+      const row = document.createElement("div");
+      row.className = "message " + role;
+      const title = document.createElement("div");
+      title.className = "role";
+      title.textContent = role;
+      const body = document.createElement("pre");
+      body.textContent = text;
+      row.append(title, body);
+      $("conversation").append(row);
+      return body;
+    }
+    function content(value) {
+      if (typeof value === "string") return value;
+      if (value?.text !== undefined) return value.text;
+      if (value?.blocks)
+        return value.blocks
+          .map((block) => block.display_text || block.text?.text || "")
+          .filter(Boolean)
+          .join("\n");
+      return "";
+    }
+    function render(snapshot) {
+      current = snapshot.info.id;
+      liveText = null;
+      $("conversation").replaceChildren();
+      for (const entry of snapshot.messages) {
+        const [role, value] = Object.entries(entry)[0];
+        const text = content(value.content);
+        if (role === "tool_result") {
+          const details = document.createElement("details");
+          details.className = "message tool";
+          const title = document.createElement("summary");
+          title.textContent =
+            (value.is_error ? "Failed: " : "Used ") + value.tool_name;
+          const body = document.createElement("pre");
+          body.textContent = text;
+          details.append(title, body);
+          $("conversation").append(details);
+        } else if (text) message(role, text);
+      }
+      options("provider", catalog, snapshot.configuration.provider);
+      models(snapshot.configuration.model);
+      reasoning(snapshot.configuration.reasoning);
+      $("mode").value = snapshot.configuration.mode;
+      $("plan").hidden = !snapshot.plan;
+      if (snapshot.plan) {
+        $("plan-title").textContent =
+          "Plan · " +
+          snapshot.plan.name +
+          " · " +
+          snapshot.plan.status.replaceAll("_", " ");
+        $("plan-body").textContent = snapshot.plan.markdown;
+        $("plan-actions").hidden = ["completed", "abandoned"].includes(snapshot.plan.status);
+        for (const id of ["implement-plan", "save-plan"]) {
+          $(id).dataset.planId = snapshot.plan.id;
+          $(id).disabled = busy;
+        }
+      }
+      active(!!snapshot.active_request);
+      showQuestion(snapshot.user_request);
+      $("conversation").scrollTop = $("conversation").scrollHeight;
+    }
+    async function snapshot() {
+      if (current) render(await api({ action: "snapshot", id: current }));
+    }
+    function notice(title, body) {
+      $("notice").hidden = false;
+      $("notice-title").textContent = title;
+      $("notice-body").textContent = body;
+    }
+    function events(id) {
+      stream?.close();
+      stream = new EventSource("/events?id=" + encodeURIComponent(id));
+      stream.onmessage = run(async (event) => {
+        if (current !== id) return;
+        const value = JSON.parse(event.data);
+        if (value === "resync" || value.resync !== undefined) {
+          await snapshot();
+          return;
+        }
+        if (value.display !== undefined) {
+          notice("Command result", value.display);
+          $("notice").open = true;
+        }
+        if (value.completed) {
+          liveText = null;
+          await snapshot();
+          await list();
+          if (value.completed.error)
+            $("error").textContent = value.completed.error;
+          return;
+        }
+        if (value.observation) {
+          const event = value.observation.event;
+          if (event.text_delta) {
+            if (!liveText) liveText = message("assistant", "");
+            liveText.textContent += event.text_delta.value;
+            $("conversation").scrollTop = $("conversation").scrollHeight;
+          }
+          if (event.user_request_ready)
+            showQuestion(event.user_request_ready.request);
+          if (event.tool_started)
+            $("status").textContent = event.tool_started.name + "…";
+        }
+      });
+      stream.onopen = run(async () => {
+        if (current === id) await snapshot();
+      });
+      stream.onerror = () => {
+        $("status").textContent = "Reconnecting…";
+      };
+    }
+    async function open(id) {
+      document.body.classList.remove("workspace-open");
+      $("workspace-toggle").setAttribute("aria-expanded", "false");
+      stream?.close();
+      $("notice").hidden = true;
+      render(await api({ action: "open", id }));
+      events(id);
+      await list();
+    }
+    async function list() {
+      const cwd = $("cwd").value.trim();
+      if (!cwd) return;
+      const data = await api({ action: "list", cwd, cursor: null });
+      $("threads").replaceChildren(
+        ...data.sessions.map((item) => {
+          const button = document.createElement("button");
+          button.textContent = item.title || "Untitled thread";
+          button.title = item.id;
+          button.className = item.id === current ? "selected" : "";
+          button.onclick = run(() => open(item.id));
+          return button;
+        }),
+      );
+    }
+    function showQuestion(request) {
+      const box = $("question");
+      box.replaceChildren();
+      box.hidden = !request;
+      if (!request) return;
+      const choices = new Map();
+      for (const question of request.questions) {
+        const group = document.createElement("fieldset");
+        group.style.border = "0";
+        group.style.padding = "0";
+        box.append(group);
+        const label = document.createElement("p");
+        label.textContent = question.prompt;
+        group.append(label);
+        const note = document.createElement("input");
+        note.placeholder = "Write an answer";
+        note.setAttribute("aria-label", question.prompt);
+        const selected = new Set();
+        for (const option of question.options) {
+          const button = document.createElement("button");
+          button.textContent = option.label;
+          button.title = option.description;
+          button.onclick = () => {
+            if (!question.allow_multiple) {
+              selected.clear();
+              for (const peer of button.parentElement.querySelectorAll(
+                "button",
+              ))
+                peer.classList.remove("primary");
+            }
+            if (selected.has(option.label)) selected.delete(option.label);
+            else selected.add(option.label);
+            button.classList.toggle("primary", selected.has(option.label));
+          };
+          group.append(button);
+        }
+        group.append(note);
+        choices.set(question.id, { selected, note });
+      }
+      const submit = document.createElement("button");
+      submit.textContent = "Send answer";
+      submit.className = "primary";
+      submit.onclick = run(async () => {
+        const answers = [...choices].map(
+          ([question_id, { selected, note }]) => ({
+            question_id,
+            selected_options: [...selected],
+            freeform_text: note.value || null,
+            none_of_above: false,
+          }),
+        );
+        await api({
+          action: "answer",
+          id: current,
+          request_id: request.id,
+          answers,
+        });
+        box.hidden = true;
+      });
+      box.append(submit);
+    }
+    $("refresh").onclick = run(list);
+    $("create").onclick = run(async () => {
+      const cwd = $("cwd").value.trim();
+      if (!cwd) throw Error("Choose a working folder first");
+      const created = await api({
+        action: "create",
+        cwd,
+        configuration: selection(),
+      });
+      document.body.classList.remove("workspace-open");
+      $("workspace-toggle").setAttribute("aria-expanded", "false");
+      $("notice").hidden = true;
+      render(created);
+      events(current);
+      await list();
+    });
+    $("send").onclick = run(async () => {
+      const text = $("prompt").value.trim();
+      if (!text) return;
+      const queued = busy;
+      await api({
+        action: "prompt",
+        id: current,
+        input: { text, images: [] },
+        delivery: busy ? "follow_up" : "start",
+      });
+      message("user", text);
+      $("prompt").value = "";
+      active(true);
+      $("status").textContent = queued ? "Follow-up queued" : "Working…";
+    });
+    $("steer").onclick = run(async () => {
+      const text = $("prompt").value.trim();
+      if (!text) return;
+      await api({ action: "steer", id: current, text });
+      $("prompt").value = "";
+      message("user", "Guidance: " + text);
+    });
+    $("cancel").onclick = run(async () => {
+      await api({ action: "cancel", id: current });
+      $("status").textContent = "Stopping…";
+    });
+    $("prompt").onkeydown = (event) => {
+      if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+        event.preventDefault();
+        $("send").click();
+      }
+    };
+    async function configure() {
+      if (current) {
+        await api({
+          action: "configure",
+          id: current,
+          configuration: selection(),
+        });
+        $("status").textContent = busy
+          ? "Configuration applies to the next prompt"
+          : "Configuration saved";
+      }
+    }
+    for (const [button, decision] of [["implement-plan", "implement"], ["save-plan", "save_and_stop"]]) {
+      $(button).onclick = run(async () => {
+        await api({ action: "decide_plan", id: current, plan_id: $(button).dataset.planId, decision });
+        await snapshot();
+      });
+    }
+    $("workspace-toggle").onclick = () => {
+      const open = document.body.classList.toggle("workspace-open");
+      $("workspace-toggle").setAttribute("aria-expanded", String(open));
+    };
+    $("provider").onchange = run(async () => {
+      models();
+      await configure();
+    });
+    $("model").onchange = run(async () => {
+      reasoning();
+      await configure();
+    });
+    $("reasoning").onchange = run(configure);
+    $("mode").onchange = run(configure);
+    run(async () => {
+      document.body.classList.add("workspace-open");
+      $("workspace-toggle").setAttribute("aria-expanded", "true");
+      catalog = await api({ action: "catalog" });
+      options(
+        "provider",
+        catalog,
+        catalog.some((item) => item.id === "chatgpt") ? "chatgpt" : null,
+      );
+      models("gpt-5.6-luna");
+      reasoning("high");
+      const folder = new URL(location.href).searchParams.get("cwd");
+      if (folder) {
+        $("cwd").value = folder;
+        await list();
+      }
+    })();
+  </script>
+</html>

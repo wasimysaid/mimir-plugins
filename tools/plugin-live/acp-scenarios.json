@@ -1,0 +1,55 @@
+{
+  "clients": {
+    "inspector": {"repository": "https://github.com/newioapp/acp-inspector.git", "revision": "57b993e5d7fff873a04841be1eebd1591eea86b6"},
+    "openhands": {"repository": "https://github.com/OpenHands/OpenHands.git", "revision": "f7fb0c4b21f5ed726edbba8a6309634ef434b004"},
+    "software-agent-sdk": {"repository": "https://github.com/OpenHands/software-agent-sdk.git", "revision": "df2ea8fa5542d5d2a543e108bc8b2d4fbbab34b1"}
+  },
+  "viewports": {"wide": [1440, 1000], "narrow": [720, 900]},
+  "scenarios": {
+    "native": {
+      "steps": [
+        {"name": "read_file", "arguments": {"paths": ["sample.txt"], "include_anchors": false}},
+        {"name": "write_file", "arguments": {"path": "sample.txt", "content": "Copper otter: reviewed.\nSecond line remains.\n"}},
+        {"name": "shell", "arguments": {"command": "printf 'shell evidence marker\\n'", "timeout_seconds": 10}}
+      ],
+      "answer": "Native scene complete: read, full-file diff, and shell."
+    },
+    "large": {
+      "steps": [{"name": "read_file", "arguments": {"paths": ["large.txt"], "start_line": 1, "end_line": 180, "include_anchors": false}}],
+      "answer": "Large UTF-8 read complete."
+    },
+    "failure": {
+      "steps": [{"name": "shell", "arguments": {"command": "printf 'intentional diagnostic marker\\n' >&2; exit 7", "timeout_seconds": 10}}],
+      "answer": "The deliberate shell failure remains inspectable."
+    },
+    "proposal": {
+      "steps": [{"name": "submit", "arguments": {
+        "name": "Copper otter implementation",
+        "proposal": [
+          {"name": "Requirements", "content": "Keep every public tool invocation intelligible in both ACP clients."},
+          {"name": "Technical Design", "content": "Persist authored semantics and preserve ordered progress. Proposal prose is not completed work."}
+        ],
+        "delivery_plan": [{"name": "Implement and verify", "description": "Run the real-process and cross-client checks; record remaining renderer limitations."}]
+      }}],
+      "answer": null
+    },
+    "compression-seed": {"steps": [], "answer": "Verified independent fixture result; preserve this public history. ", "repeat": 300},
+    "compression-check": {"steps": [], "answer": "Checkpoint continuation complete."},
+    "plugin": {"steps": [{"name": "GuestEcho", "arguments": {"value": "authored-metadata"}}], "answer": "Authored plugin tool completed."},
+    "mcp": {"steps": [{"name": "mcp", "arguments": {"action": "call_tool", "server": "evidence", "tool": "rich_fixture", "arguments": {}}}], "answer": "Rich MCP fixture completed."},
+    "compression": {"steps": [], "answer": "Checkpoint continuation complete."},
+
+    "model": {"steps": [], "answer": "Selected provider model: {model}."},
+    "retry": {"steps": [], "fail_first": true, "answer": "Retry scene committed answer."},
+    "hold": {"steps": [], "hold": true, "answer": "Held request released."},
+    "recovery": {"steps": [], "answer": "Recovery turn completed after cancellation."}
+  },
+  "remaining_matrix": [
+    "plugin authored title, interception/takeover, removal before replay",
+    "MCP typed text/media/resource content and correlated progress",
+    "foreground/background children, stale completion, continuation/replacement",
+    "applied manual/automatic compression usage, cancellation during compression",
+    "proposal document versus compact native Plan",
+    "slow-consumer lag, reconnect and idle plugin-originated config updates"
+  ]
+}

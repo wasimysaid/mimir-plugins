@@ -1,0 +1,15 @@
+[package]
+name = "mimir-catalog-example"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+mimir-plugin-sdk = { path = "../../../crates/mimir-plugin-sdk" }
+wasip3 = "=0.8.0"
+url = "=2.5.8"
+
+[workspace]

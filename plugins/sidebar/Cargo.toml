@@ -1,0 +1,20 @@
+[package]
+name = "mimir-sidebar"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+unicode-width = "=0.2.2"
+mimir-plugin-sdk = { path = "../../crates/mimir-plugin-sdk" }
+
+[workspace]
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

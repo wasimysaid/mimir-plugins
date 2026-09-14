@@ -1,0 +1,77 @@
+# Independent Wasm plugins
+
+Each directory has its own locked Cargo workspace, SDK dependency, manifest,
+license and build/install instructions. Build the production host first, then
+build and install packages without rebuilding it.
+
+Packages: [Ponytail](ponytail/README.md), [memory](memory/README.md),
+[web](web/README.md), [question](question/README.md), [multi-language lens](lens/README.md),
+[permission](permission/README.md), [sidebar](sidebar/README.md),
+[BTW](btw/README.md) and [Loop](loop/README.md).
+
+The [Rust SDK](../crates/mimir-plugin-sdk/README.md) supplies the shared WIT
+bindings, callback exports, and JSON conversion. Its template is the starting
+point for a new plugin. These in-tree examples use a path dependency; the
+external template uses the SDK's release version. The SDK version is not a
+runtime compatibility gate: imported capability contracts and callback types
+are checked independently. See [compatibility](../crates/mimir-plugin-sdk/README.md#compatibility).
+
+
+The concise [capability cookbook](../docs/plugin-capabilities.md) maps providers,
+live tools, composer actions, profiles, services, observations, state, and
+replay to maintained SDK-only examples. These packages compose through host
+services; none introduces another scheduler, provider loop, or renderer.
+
+## Composable session commands
+
+[BTW](btw/README.md) provides TUI `/btw <question>` and bare `/btw` answer
+browsing. It combines a developer-selected bounded context snapshot (last five
+messages by default, with a byte budget), independent tool-free inference,
+owner-memory history and an existing view. No whole-history read is required,
+and side Q&A never enters the main conversation.
+
+[Loop](loop/README.md) provides `/loop [interval] [prompt]`, `/proactive`, and
+`/loop stop|status`. A retained service, WASI monotonic clocks and ordinary
+receipt-based Session Control admission compose repetition; there is no host
+scheduler. It permits one accepted iteration at a time and cancels only its
+own receipt on stop. Omitted intervals use a safe completion-paced delay;
+omitted prompts use workspace `loop.md` or plugin maintenance guidance.
+
+Both use non-owning `current`, not an owning `open`. Last-owner close stops
+session-live work and discards memory; detaching one frontend need not close
+the last owner. Saved-session reopen does not restart repetition. See each
+package for exact configuration, revision behavior and build commands. Include
+its `LICENSE` alongside `mimir-plugin.toml` and `plugin.wasm` when packaging.
+
+## Tool titles and UI ownership
+
+Plugin slash commands use short names such as `/remote` in completion and input.
+The host retains the plugin namespace internally; fully qualified commands such
+as `/com.example.plugin:remote` also work. Native commands and aliases keep priority.
+If plugins share a short name, completion shows their qualified names and typing
+the ambiguous short name asks you to choose one. This applies to TUI, ACP and
+headless command routing without changing the plugin interface.
+
+Tool Catalog descriptors declare typed presentation, separate from model-visible
+names, schemas and permissions. Supply a short human start title and an honest
+semantic kind; per-result typed overrides can refine title, kind, summary and
+locations. Absent override fields inherit the admitted invocation's values.
+A plugin taking over a native name still owns its presentation—ACP and TUI do
+not reconstruct headings from that name or arbitrary arguments.
+
+See [the SDK presentation example](../crates/mimir-plugin-sdk/README.md#tool-presentation).
+Public rich content is typed and distinct from model content. Keep useful
+diagnostics visible and summaries short.
+
+Panels can opt into `fill-height` to share the remaining wide side-column height;
+content stays top-aligned and compact scenes remain content-sized. Changes to
+this contract affect plugins using the TUI capability, not unrelated commands.
+
+The host owns overlay borders, the `╱` header, padding, theme and responsive
+placement. Scene bounds describe content; chrome is added outside it, and input
+hit regions use that same content area. Plugins supply semantic blocks, emphasis,
+spacers and wide/narrow/tiny scenes, not terminal frames. Compact dialogs drop
+decorative header space before sacrificing useful content. Inspection panels
+become compact below the transcript on narrow terminals and hide on tiny ones.
+Inline permission UI is the existing host approval interaction triggered by a
+pre-execution `ask`, not a new permission framework or an arbitrary widget slot.

@@ -1,0 +1,4 @@
+node_modules/
+/composer/dist/
+/native-provider/dist/
+/provider-bridge/dist/

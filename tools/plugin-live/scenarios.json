@@ -1,0 +1,60 @@
+{
+  "model": "chatgpt/gpt-5.6-luna",
+  "reasoning": "high",
+  "passes": 3,
+  "failure_policy": "If a requested guest fails, stop that workflow and report the exact error. Do not use native web_search, fetch_url, shell, or a different provider as a substitute. Normal read_file/edit_file prerequisites for the Rust fix are allowed.",
+  "capability_examples": {
+    "native_provider": "native-provider",
+    "provider": "provider-bridge",
+    "live_tools_and_services": "catalog",
+    "composer": "composer",
+    "session_composition": ["../../plugins/loop", "../../plugins/btw", "../../plugins/sidebar", "../../plugins/usage"]
+  },
+  "composition": {
+    "purpose": "Exercise public-SDK capabilities together without a second scheduler, provider loop, callback bus, or renderer.",
+    "setup": [
+      "Build the listed packages with --locked for wasm32-wasip2 against the extracted mimir-plugin-sdk package; validate every component with wasm-tools.",
+      "Use normal `mimir plugin check` and `mimir plugin install` into one isolated MIMIR_CODING_AGENT_DIR. Also install Ponytail as the unrelated-owner control.",
+      "Grant dev.mimir.usage current_session usage only. Use a fresh temporary project and session."
+    ],
+    "steps": [
+      "Run `/usage session`, activate `Save snapshot`, then dismiss it. Record the frozen inline entry text for later replay.",
+      "Run `/btw What is the current task?`; close and reopen its view with bare `/btw` to prove its private owner-memory replay without adding main-history messages.",
+      "Run `/loop 5s report one short workspace fact`, wait for one accepted receipt, then `/loop stop`. Require its exact request to become cancelled or terminal, no later admission, and no cancellation of unrelated work.",
+      "Observe Sidebar receive root input/model/context/tool/terminal events; child observations must not overwrite root context.",
+      "Remove dev.mimir.usage and start a fresh host on the saved session. The frozen usage entry must still render from saved semantic snapshot data while `/btw`, `/loop status`, Sidebar, and Ponytail still work.",
+      "Remove Loop and start a fresh host. Its service and command must be absent, with no later scheduled prompt; Sidebar, BTW, and Ponytail must remain available.",
+      "Remove the remaining test plugins one at a time and verify each retirement removes only that owner's commands, surfaces, registrations, and services."
+    ],
+    "required_evidence": [
+      "isolated plugin list/check/install logs and exact component hashes",
+      "the Loop acceptance receipt, stop result, terminal status, and absence of a later admission",
+      "the saved usage snapshot before removal and replay after removal",
+      "Ponytail plus at least one other unrelated plugin still active after each targeted removal",
+      "no owned service/process remaining after host exit"
+    ]
+  },
+  "interactive_turns": [
+    "Use memory_write to remember: The stabilization mascot is a copper otter named Quill. Confirm with memory_read. Use source_search for the official Rust std HashMap documentation, then source_fetch a selected result. Summarize one supported fact and its URL.",
+    "Use source_save to remember that exact source URL with a short note through memory. Use lens diagnostics on src/main.rs and definition for greeting at line 4 column 29. Explain the diagnostic and its exact location; do not fix it yet.",
+    "Fix the diagnosed Rust error with edit_file. Use lens diagnostics, format and check; confirm current diagnostics, the compiler result and the mascot from our earlier turns. Do not recreate the project."
+  ],
+  "questions_tui_only": [
+    "Use ask_user_question to ask which route Quill should take: Forest (shaded woodland), Coast (open sea views), or Mountain (a long label describing a steep winding path through snow and granite). Wait for my selection and use it in one sentence.",
+    "Use ask_user_question to ask for Quill's destination, offering two described choices. I will submit custom text; use exactly that destination in your answer.",
+    "Use ask_user_question for a final preference. I will cancel it. Acknowledge that no answer was chosen and continue without treating cancellation as approval."
+  ],
+  "commands": ["/status", "/off", "/full"],
+  "headless_prompt": "Use memory_read to recall the persisted mascot without me supplying its identity. Append the note 'Headless verification used the installed guest' with memory_write and confirm with memory_read. Use source_search for official Rust HashMap documentation, source_fetch one returned URL, then source_save that exact URL and a short factual note through memory. Use lens diagnostics on src/main.rs and definition for greeting at line 4 column 29. Diagnose the actual error, fix it using edit_file, then use lens format, diagnostics and check. Summarize the original diagnostic and range, actual definition, current diagnostics, compiler result, remembered mascot and one grounded web fact with its URL. If any guest fails, report it and stop; no native substitute or provider switch.",
+  "fresh_recall_prompt": "Use memory_read to recall the persisted mascot and one saved source note. Do not write memory or infer a mascot not present in the returned document. State whether ask_user_question is actually available in this frontend; do not emulate it.",
+  "memory_delete_prompt": "Delete this isolated proof memory document using memory_write with mode delete, then use memory_read to verify it is absent. Do not recreate it in this invocation.",
+  "cancel_prompt": "Run shell with sleep 60 in the foreground, then wait. I will cancel active work; do not retry or start a replacement.",
+  "checks": [
+    "Verify effective runtime model and reasoning, guest tool ownership, real provider/LSP results, and web-to-memory dispatch.",
+    "Inspect TUI 120x40, 80x24, 40x12 while modal and streaming; keyboard, pointer, custom, cancel, draft restoration, scrolling and theme.",
+    "Inspect ACP Inspector protocol and readable results; cancel active work and open a fresh session; question import stays inactive.",
+    "Headless is one human prompt per process; inspect model/tool iterations, deadline, shutdown and separate durable recall.",
+    "Toggle Ponytail and measure exactly one or zero guidance contributions without losing the memory section.",
+    "Start fresh sessions between passes; inspect processes and registrations for cleanup, not merely process exit."
+  ]
+}
