@@ -1,0 +1,4 @@
+manifest_version = 1
+id = "dev.mimir.automod"
+version = "0.1.0"
+artifact = "plugin.wasm"
