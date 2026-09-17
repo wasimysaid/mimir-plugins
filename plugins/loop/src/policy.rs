@@ -292,12 +292,34 @@ pub fn parse_verdict(text: &str) -> Result<Verdict, String> {
     }
 }
 
+/// Compose the text submitted for one iteration.
+///
+/// `--until` loops state the user's own condition in the submitted turn so the
+/// agent works toward it; judge verdicts never enter session history.
+pub fn iteration_text(prompt: &str, acceptance: Option<&str>) -> String {
+    match acceptance {
+        Some(condition) => {
+            format!("{prompt}\n\nAcceptance criterion (this loop resubmits until met): {condition}")
+        }
+        None => prompt.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn config() -> Config {
         Config::default()
+    }
+
+    #[test]
+    fn iteration_text_appends_only_until_acceptance() {
+        assert_eq!(iteration_text("check the deploy", None), "check the deploy");
+        assert_eq!(
+            iteration_text("check the deploy", Some("deployment is healthy")),
+            "check the deploy\n\nAcceptance criterion (this loop resubmits until met): deployment is healthy"
+        );
     }
 
     #[test]

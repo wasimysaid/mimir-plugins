@@ -1,5 +1,6 @@
 use crate::policy::{
-    Completion, CompletionAction, Config, JudgeMode, MAINTENANCE, Policy, Schedule, parse_verdict,
+    Completion, CompletionAction, Config, JudgeMode, MAINTENANCE, Policy, Schedule, iteration_text,
+    parse_verdict,
 };
 use futures::lock::Mutex;
 use mimir_plugin_sdk::raw::{
@@ -136,6 +137,7 @@ struct Run {
     policy: RefCell<Policy>,
     prompt: String,
     condition: Option<String>,
+    acceptance: Option<String>,
     status: RefCell<String>,
 }
 struct Loop {
@@ -295,7 +297,7 @@ impl Loop {
                     .prompt(
                         context,
                         sessions::Input {
-                            text: run.prompt.clone(),
+                            text: iteration_text(&run.prompt, run.acceptance.as_deref()),
                             images: vec![],
                             skills: vec![],
                         },
@@ -465,10 +467,10 @@ impl Commands for Loop {
                 } else {
                     schedule.prompt
                 };
-                let condition = match schedule.judge {
-                    JudgeMode::Prompt => Some(prompt.clone()),
-                    JudgeMode::Until(condition) => Some(condition),
-                    JudgeMode::Forever => None,
+                let (condition, acceptance) = match schedule.judge {
+                    JudgeMode::Prompt => (Some(prompt.clone()), None),
+                    JudgeMode::Until(condition) => (Some(condition.clone()), Some(condition)),
+                    JudgeMode::Forever => (None, None),
                 };
                 let session = sessions::current(context)?.ok_or("Loop requires a live session")?;
                 let run = Rc::new(Run {
@@ -476,6 +478,7 @@ impl Commands for Loop {
                     policy: RefCell::new(Policy::new(now(), schedule.interval, &self.config)),
                     prompt,
                     condition,
+                    acceptance,
                     status: RefCell::new("Starting".into()),
                 });
                 *self.run.borrow_mut() = Some(run);
