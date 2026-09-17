@@ -30,12 +30,16 @@ messages by default, with a byte budget), independent tool-free inference,
 owner-memory history and an existing view. No whole-history read is required,
 and side Q&A never enters the main conversation.
 
-[Loop](loop/README.md) provides `/loop [interval] [prompt]`, `/proactive`, and
-`/loop stop|status`. A retained service, WASI monotonic clocks and ordinary
-receipt-based Session Control admission compose repetition; there is no host
-scheduler. It permits one accepted iteration at a time and cancels only its
-own receipt on stop. Omitted intervals use a safe completion-paced delay;
-omitted prompts use workspace `loop.md` or plugin maintenance guidance.
+[Loop](loop/README.md) provides `/loop [interval] [prompt]`, explicit
+`--until` and `--forever` modes, `/proactive`, and `/loop stop|status`. A retained
+service, WASI monotonic clocks and ordinary receipt-based Session Control
+admission compose repetition; there is no host scheduler. It permits one
+accepted iteration at a time, correlates each exact receipt with its root output,
+and uses one bounded tool-free verdict to self-stop. API failures retry with a
+bounded backoff budget; cancellation stops immediately. The command remains
+available during active work, and explicit stop cancels only its own receipt.
+Omitted intervals use a safe completion-paced delay; omitted prompts use
+workspace `loop.md` or plugin maintenance guidance.
 
 Both use non-owning `current`, not an owning `open`. Last-owner close stops
 session-live work and discards memory; detaching one frontend need not close

@@ -1,11 +1,13 @@
-use crate::policy::{Config, MAINTENANCE, Policy, Schedule};
+use crate::policy::{
+    Completion, CompletionAction, Config, JudgeMode, MAINTENANCE, Policy, Schedule, parse_verdict,
+};
 use futures::lock::Mutex;
 use mimir_plugin_sdk::raw::{
-    agent_types, human_commands, plugin_runtime, plugin_services, plugin_state,
-    session_control as sessions,
+    agent_types, human_commands, model_runtime, plugin_runtime, plugin_services, plugin_state,
+    session_control as sessions, session_observation as observations,
 };
 use mimir_plugin_sdk::{
-    CallContext, Commands, Plugin, Services, exports::human_command_handler as commands,
+    CallContext, Commands, Plugin, Services, exports::human_command_handler as commands, model,
 };
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 use wasip3::{
@@ -17,6 +19,42 @@ const RECEIPT: &[u8] = b"outstanding";
 fn now() -> u64 {
     // Round up so second-resolution policy deadlines never shorten a delay.
     clock::now().div_ceil(1_000_000_000)
+}
+
+const JUDGE_INPUT_BYTES: usize = 32 * 1024;
+const JUDGE_OUTPUT_BYTES: usize = 32;
+const JUDGE_MAX_TOKENS: u32 = 2048;
+
+fn message_text(message: &agent_types::Message) -> Result<String, String> {
+    let agent_types::Message::Assistant(message) = message else {
+        return Err("iteration completed without an assistant output".into());
+    };
+    let mut text = String::new();
+    match &message.content {
+        agent_types::MessageContent::Text(value) => text.push_str(value),
+        agent_types::MessageContent::Blocks(blocks) => {
+            for block in blocks {
+                let value = match block {
+                    agent_types::ContentBlock::Text(block) => Some(block.text.as_str()),
+                    agent_types::ContentBlock::DisplayText(value) => Some(value.as_str()),
+                    _ => None,
+                };
+                if let Some(value) = value {
+                    if value.len() > JUDGE_INPUT_BYTES.saturating_sub(text.len()) {
+                        return Err("iteration output exceeds the judge input bound".into());
+                    }
+                    text.push_str(value);
+                }
+            }
+        }
+    }
+    if text.trim().is_empty() {
+        return Err("iteration completed without textual assistant output".into());
+    }
+    if text.len() > JUDGE_INPUT_BYTES {
+        return Err("iteration output exceeds the judge input bound".into());
+    }
+    Ok(text)
 }
 fn saved_receipt() -> Result<Option<String>, String> {
     plugin_state::get(plugin_state::StateScope::Memory, RECEIPT)
@@ -97,6 +135,7 @@ struct Run {
     session: sessions::Session,
     policy: RefCell<Policy>,
     prompt: String,
+    condition: Option<String>,
     status: RefCell<String>,
 }
 struct Loop {
@@ -136,7 +175,10 @@ impl Loop {
             async || {
                 let service = self.service.borrow_mut().take();
                 if let Some(service) = service {
-                    service.stop().await?;
+                    // The service task carries its own terminal result; a loop
+                    // that already stopped returns that reason here. Retirement
+                    // succeeds regardless of it, per the stop handshake.
+                    let _ = service.stop().await;
                 }
                 Ok(())
             },
@@ -159,10 +201,16 @@ impl Loop {
             Some(run) => {
                 let p = run.policy.borrow();
                 Ok(format!(
-                    "Loop: {}; completed {}; outstanding {}; {}",
+                    "Loop: {}; completed {}; failures {}; judge failures {}; condition {}; verdict {}; outstanding {}; next due {}; reason {}; {}",
                     if p.stopped { "stopped" } else { "running" },
                     p.completed,
+                    p.consecutive_failures,
+                    p.judge_failures,
+                    run.condition.as_deref().unwrap_or("disabled (--forever)"),
+                    p.last_verdict.as_deref().unwrap_or("none"),
                     p.receipt.as_deref().unwrap_or("none"),
+                    p.due,
+                    p.stop_reason.as_deref().unwrap_or("none"),
                     run.status.borrow()
                 ))
             }
@@ -173,16 +221,66 @@ impl Loop {
             }),
         }
     }
+
+    async fn judge(
+        &self,
+        context: &CallContext,
+        run: &Run,
+        output: Result<String, String>,
+    ) -> Result<crate::policy::Verdict, String> {
+        let output = output?;
+        let condition = run
+            .condition
+            .as_deref()
+            .ok_or("completion judge is disabled")?;
+        let snapshot = run.session.snapshot(context).await?;
+        // Session Control reports provider and bare model id separately while
+        // Model Runtime infers through qualified `provider/model` catalog ids.
+        let session_judge = snapshot
+            .configuration
+            .provider
+            .as_deref()
+            .zip(snapshot.configuration.model.as_deref())
+            .map(|(provider, model)| format!("{provider}/{model}"));
+        let selected_model = self
+            .config
+            .judge_model
+            .clone()
+            .or(session_judge)
+            .ok_or("No session model is configured for the completion judge")?;
+        let input = format!(
+            "Completion condition:\n{condition}\n\nExact output from the completed loop iteration:\n{output}"
+        );
+        let mut request = model::text_request(
+            selected_model,
+            vec![model::user_message(input)],
+            "Judge only whether the completion condition is established by the supplied iteration output. No tools are available. Reply with exactly `met` or `not_met`; use `not_met` whenever evidence is insufficient.",
+            JUDGE_MAX_TOKENS,
+        );
+
+        // Thinking models charge reasoning tokens to max_tokens; a bare-word
+        // verdict needs reasoning off and a generous reply bound.
+        request.options.reasoning_effort = Some(agent_types::ReasoningEffort::Off);
+        let response =
+            model::collect_text(model_runtime::infer(context, &request)?, JUDGE_OUTPUT_BYTES)
+                .await?;
+        parse_verdict(&response.text)
+    }
+
     async fn repeat(&self, context: &CallContext, run: &Run) -> Result<(), String> {
-        // Subscribe before the first admission, so even immediate completion is seen.
+        // Root run-complete and receipt completion share this ordered stream. The
+        // host drains observations before publishing Completed, so the last root
+        // output consumed at our exact receipt belongs to that receipt. Every
+        // unrelated completion clears the candidate.
         let mut events = run.session.subscribe()?;
+        let mut root_output: Option<Result<String, String>> = None;
         loop {
             if run.policy.borrow().stopped {
                 return Ok(());
             }
             let due = {
                 let policy = run.policy.borrow();
-                (policy.completed > 0).then_some(policy.due)
+                (policy.completed > 0 || policy.consecutive_failures > 0).then_some(policy.due)
             };
             if let Some(due) = due {
                 clock::wait_until(due.saturating_mul(1_000_000_000)).await;
@@ -205,7 +303,6 @@ impl Loop {
                     )
                     .await?;
                 run.policy.borrow_mut().accepted(id.clone());
-                // No await between admission receipt and owner-memory retention.
                 save_receipt(Some(&id))?;
             }
             if run.policy.borrow().stopped {
@@ -221,35 +318,98 @@ impl Loop {
             'completion: loop {
                 let (status, batch) = events.read(Vec::with_capacity(32)).await;
                 for event in batch {
-                    let success = match event {
-                        sessions::Event::Completed(completion) if completion.request_id == id => {
-                            Some(
-                                completion.error.is_none()
-                                    && completion.stop_reason != "cancelled"
-                                    && completion.stop_reason != "interrupted",
-                            )
-                        }
-                        sessions::Event::Resync => {
-                            let snapshot = run.session.snapshot(context).await?;
-                            match snapshot.requests.iter().find(|r| r.id == id).map(|r| r.status) {
-                                Some(sessions::RequestStatus::Queued | sessions::RequestStatus::Running) => None,
-                                Some(sessions::RequestStatus::Completed) => Some(true),
-                                Some(_) => Some(false),
-                                None => return Err("Loop receipt missing during resync; stopped rather than risking duplicate submission. Use /loop stop.".into()),
+                    match event {
+                        sessions::Event::Observation(observation)
+                            if observation.source.agent_id == observation.source.session_id
+                                && observation.source.parent_agent_id.is_none() =>
+                        {
+                            if let observations::Event::RunComplete(completion) = observation.event
+                            {
+                                root_output = Some(message_text(&completion.message));
                             }
                         }
-                        _ => None,
-                    };
-                    if let Some(success) = success {
-                        run.policy.borrow_mut().complete(&id, now(), success);
-                        save_receipt(None)?;
-                        if !success {
-                            return Err(
-                                "Loop iteration failed or was cancelled; repetition stopped".into(),
-                            );
+                        sessions::Event::Completed(completion) => {
+                            if completion.request_id != id {
+                                root_output = None;
+                                continue;
+                            }
+                            let outcome = if completion.error.is_some()
+                                || completion.stop_reason == "error"
+                            {
+                                Completion::Failure
+                            } else if matches!(
+                                completion.stop_reason.as_str(),
+                                "cancelled" | "interrupted"
+                            ) {
+                                Completion::Cancelled
+                            } else {
+                                Completion::Success
+                            };
+                            let action = run.policy.borrow_mut().complete(&id, now(), outcome);
+                            save_receipt(None)?;
+                            match outcome {
+                                Completion::Failure => {
+                                    if action == CompletionAction::Stopped {
+                                        return Err(run
+                                            .policy
+                                            .borrow()
+                                            .stop_reason
+                                            .clone()
+                                            .unwrap_or_else(|| {
+                                                "iteration failure budget exhausted".into()
+                                            }));
+                                    }
+                                    *run.status.borrow_mut() = format!(
+                                        "Iteration failed; retrying after backoff ({}/{})",
+                                        run.policy.borrow().consecutive_failures,
+                                        self.config.max_failures
+                                    );
+                                }
+                                Completion::Cancelled => return Ok(()),
+                                Completion::Success => {
+                                    if run.condition.is_some() {
+                                        *run.status.borrow_mut() =
+                                            "Judging exact iteration output".into();
+                                        let verdict = self
+                                            .judge(
+                                                context,
+                                                run,
+                                                root_output.take().unwrap_or_else(|| {
+                                                    Err("matching completion had no correlated root run output".into())
+                                                }),
+                                            )
+                                            .await;
+                                        if run.policy.borrow_mut().judged(verdict)
+                                            == CompletionAction::Stopped
+                                        {
+                                            let policy = run.policy.borrow();
+                                            if policy.last_verdict.as_deref() != Some("met") {
+                                                return Err(policy
+                                                    .stop_reason
+                                                    .clone()
+                                                    .unwrap_or_else(|| {
+                                                        "completion judge failure budget exhausted"
+                                                            .into()
+                                                    }));
+                                            }
+                                            return Ok(());
+                                        }
+                                    }
+                                    *run.status.borrow_mut() =
+                                        "Waiting for next monotonic deadline".into();
+                                }
+                            }
+                            break 'completion;
                         }
-                        *run.status.borrow_mut() = "Waiting for next monotonic deadline".into();
-                        break 'completion;
+                        sessions::Event::Resync => {
+                            root_output = None;
+                            let snapshot = run.session.snapshot(context).await?;
+                            match snapshot.requests.iter().find(|r| r.id == id).map(|r| r.status) {
+                                Some(sessions::RequestStatus::Queued | sessions::RequestStatus::Running) => {}
+                                Some(_) | None => return Err("Loop receipt/output correlation was lost during event resync; stopped rather than judging unrelated output or risking duplicate submission. Use /loop stop.".into()),
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 if matches!(status, mimir_plugin_sdk::wit_bindgen::StreamResult::Dropped) {
@@ -275,8 +435,10 @@ impl Plugin for Loop {
                     .into(),
                 aliases: vec!["proactive".into()],
                 argument: human_commands::Argument::Optional(
-                    "[interval] [prompt] | stop | status".into(),
+                    "[interval] [--until condition -- | --forever] [prompt] | stop | status".into(),
                 ),
+                availability: human_commands::Availability::Any,
+
                 order: 40,
             })?,
         })
@@ -303,15 +465,17 @@ impl Commands for Loop {
                 } else {
                     schedule.prompt
                 };
+                let condition = match schedule.judge {
+                    JudgeMode::Prompt => Some(prompt.clone()),
+                    JudgeMode::Until(condition) => Some(condition),
+                    JudgeMode::Forever => None,
+                };
                 let session = sessions::current(context)?.ok_or("Loop requires a live session")?;
                 let run = Rc::new(Run {
                     session,
-                    policy: RefCell::new(Policy::new(
-                        now(),
-                        schedule.interval,
-                        self.config.delay_seconds,
-                    )),
+                    policy: RefCell::new(Policy::new(now(), schedule.interval, &self.config)),
                     prompt,
+                    condition,
                     status: RefCell::new("Starting".into()),
                 });
                 *self.run.borrow_mut() = Some(run);
@@ -325,7 +489,7 @@ impl Commands for Loop {
                         return Err(error);
                     }
                 }
-                "Loop started for this live session. Use /loop stop to stop and cancel only its pending iteration.".into()
+                "Loop started for this live session. Successful iterations are judged unless --forever was selected; use /loop stop to cancel only its pending iteration.".into()
             }
         };
         Ok(commands::CommandOutcome::Display(message))
@@ -347,7 +511,11 @@ impl Services for Loop {
             .clone()
             .ok_or("Loop was stopped before service admission")?;
         let result = self.repeat(context, &run).await;
-        run.policy.borrow_mut().stop();
+        if let Err(error) = &result
+            && !run.policy.borrow().stopped
+        {
+            run.policy.borrow_mut().stop_with_reason(error.clone());
+        }
         if let Err(error) = &result {
             run.status.borrow_mut().clone_from(error);
             let _ = context.emit_diagnostic(plugin_runtime::Severity::Error, "loop-stopped", error);

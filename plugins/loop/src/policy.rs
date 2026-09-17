@@ -8,10 +8,20 @@ pub const MAINTENANCE: &str = "Review the current task and workspace for useful 
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub delay_seconds: u64,
+    pub failure_delay_seconds: u64,
+    pub max_failures: u32,
+    pub max_judge_failures: u32,
+    pub judge_model: Option<String>,
 }
 impl Default for Config {
     fn default() -> Self {
-        Self { delay_seconds: 60 }
+        Self {
+            delay_seconds: 60,
+            failure_delay_seconds: 30,
+            max_failures: 3,
+            max_judge_failures: 3,
+            judge_model: None,
+        }
     }
 }
 impl Config {
@@ -19,13 +29,40 @@ impl Config {
         if !(MIN_DELAY..=MAX_INTERVAL).contains(&self.delay_seconds) {
             return Err("loop.delay_seconds must be between 5 and 86400".into());
         }
+        if !(MIN_DELAY..=MAX_INTERVAL).contains(&self.failure_delay_seconds) {
+            return Err("loop.failure_delay_seconds must be between 5 and 86400".into());
+        }
+        if self.max_failures == 0 || self.max_failures > 100 {
+            return Err("loop.max_failures must be between 1 and 100".into());
+        }
+        if self.max_judge_failures == 0 || self.max_judge_failures > 100 {
+            return Err("loop.max_judge_failures must be between 1 and 100".into());
+        }
+        if self
+            .judge_model
+            .as_ref()
+            .is_some_and(|model| model.trim().is_empty() || model.len() > 512)
+        {
+            return Err(
+                "loop.judge_model must be a non-empty model id of at most 512 bytes".into(),
+            );
+        }
         Ok(())
     }
 }
+
+#[derive(Debug, PartialEq)]
+pub enum JudgeMode {
+    Prompt,
+    Until(String),
+    Forever,
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Schedule {
     pub interval: Option<u64>,
     pub prompt: String,
+    pub judge: JudgeMode,
 }
 impl Schedule {
     pub fn parse(tail: &str) -> Result<Self, String> {
@@ -56,10 +93,35 @@ impl Schedule {
         } else {
             None
         };
-        let prompt = if interval.is_some() {
+        let body = if interval.is_some() {
             rest.trim()
         } else {
             tail
+        };
+        let (judge, prompt) = if let Some(prompt) = body.strip_prefix("--forever") {
+            if !prompt.is_empty() && !prompt.starts_with(char::is_whitespace) {
+                return Err("Use `--forever <prompt>`".into());
+            }
+            (JudgeMode::Forever, prompt.trim())
+        } else if let Some(until) = body.strip_prefix("--until") {
+            if !until.starts_with(char::is_whitespace) {
+                return Err("Use `--until <condition> -- <prompt>`".into());
+            }
+            let until = until.trim_start();
+            let (condition, prompt) = until
+                .split_once(" -- ")
+                .or_else(|| until.strip_suffix(" --").map(|condition| (condition, "")))
+                .ok_or("Use `--until <condition> -- <prompt>`")?;
+            let condition = condition.trim();
+            if condition.is_empty() {
+                return Err("Loop completion condition cannot be empty".into());
+            }
+            if condition.len() > 8192 {
+                return Err("Loop completion condition exceeds 8192 bytes".into());
+            }
+            (JudgeMode::Until(condition.into()), prompt.trim())
+        } else {
+            (JudgeMode::Prompt, body)
         };
         if prompt.len() > 8192 {
             return Err("Loop prompt exceeds 8192 bytes".into());
@@ -67,8 +129,29 @@ impl Schedule {
         Ok(Self {
             interval,
             prompt: prompt.into(),
+            judge,
         })
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Completion {
+    Success,
+    Failure,
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompletionAction {
+    Ignored,
+    Continue,
+    Stopped,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Met,
+    NotMet,
 }
 
 /// One admission slot, no tick queue. Times are monotonic seconds.
@@ -77,22 +160,36 @@ pub struct Policy {
     pub receipt: Option<String>,
     pub due: u64,
     pub completed: u64,
+    pub consecutive_failures: u32,
+    pub judge_failures: u32,
+    pub last_verdict: Option<String>,
+    pub stop_reason: Option<String>,
     submitted: u64,
     admitting: bool,
     interval: Option<u64>,
     delay: u64,
+    failure_delay: u64,
+    max_failures: u32,
+    max_judge_failures: u32,
 }
 impl Policy {
-    pub fn new(now: u64, interval: Option<u64>, delay: u64) -> Self {
+    pub fn new(now: u64, interval: Option<u64>, config: &Config) -> Self {
         Self {
             stopped: false,
             receipt: None,
             due: now,
             completed: 0,
+            consecutive_failures: 0,
+            judge_failures: 0,
+            last_verdict: None,
+            stop_reason: None,
             submitted: now,
             admitting: false,
             interval,
-            delay,
+            delay: config.delay_seconds,
+            failure_delay: config.failure_delay_seconds,
+            max_failures: config.max_failures,
+            max_judge_failures: config.max_judge_failures,
         }
     }
     pub fn begin(&mut self, now: u64) -> bool {
@@ -109,52 +206,138 @@ impl Policy {
         self.receipt = Some(receipt);
     }
     pub fn stop(&mut self) {
-        self.stopped = true;
+        self.stop_with_reason("stopped explicitly");
     }
-    pub fn complete(&mut self, receipt: &str, now: u64, success: bool) -> bool {
+    pub fn stop_with_reason(&mut self, reason: impl Into<String>) {
+        self.stopped = true;
+        self.stop_reason = Some(reason.into());
+    }
+    pub fn complete(
+        &mut self,
+        receipt: &str,
+        now: u64,
+        completion: Completion,
+    ) -> CompletionAction {
         if self.receipt.as_deref() != Some(receipt) {
-            return false;
+            return CompletionAction::Ignored;
         }
         self.receipt = None;
-        if !success {
-            self.stopped = true;
-            return true;
+        match completion {
+            Completion::Cancelled => {
+                self.stop_with_reason("iteration was cancelled or interrupted");
+                CompletionAction::Stopped
+            }
+            Completion::Failure => {
+                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                if self.consecutive_failures >= self.max_failures {
+                    self.stop_with_reason(format!(
+                        "iteration failed {} consecutive times",
+                        self.consecutive_failures
+                    ));
+                    CompletionAction::Stopped
+                } else {
+                    self.due = now.saturating_add(self.failure_delay);
+                    CompletionAction::Continue
+                }
+            }
+            Completion::Success => {
+                self.completed = self.completed.saturating_add(1);
+                self.consecutive_failures = 0;
+                self.due = match self.interval {
+                    Some(interval) => self
+                        .submitted
+                        .saturating_add(interval)
+                        .max(now.saturating_add(MIN_DELAY)),
+                    None => now.saturating_add(self.delay),
+                };
+                CompletionAction::Continue
+            }
         }
-        self.completed += 1;
-        self.due = match self.interval {
-            Some(interval) => self
-                .submitted
-                .saturating_add(interval)
-                .max(now.saturating_add(MIN_DELAY)),
-            None => now.saturating_add(self.delay),
-        };
-        true
+    }
+    pub fn judged(&mut self, result: Result<Verdict, String>) -> CompletionAction {
+        match result {
+            Ok(Verdict::Met) => {
+                self.judge_failures = 0;
+                self.last_verdict = Some("met".into());
+                self.stop_with_reason("completion condition was judged met");
+                CompletionAction::Stopped
+            }
+            Ok(Verdict::NotMet) => {
+                self.judge_failures = 0;
+                self.last_verdict = Some("not_met".into());
+                CompletionAction::Continue
+            }
+            Err(error) => {
+                self.judge_failures = self.judge_failures.saturating_add(1);
+                self.last_verdict = Some(format!("judge error: {error}"));
+                if self.judge_failures >= self.max_judge_failures {
+                    self.stop_with_reason(format!(
+                        "completion judge failed {} consecutive times: {error}",
+                        self.judge_failures
+                    ));
+                    CompletionAction::Stopped
+                } else {
+                    CompletionAction::Continue
+                }
+            }
+        }
+    }
+}
+
+pub fn parse_verdict(text: &str) -> Result<Verdict, String> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "met" => Ok(Verdict::Met),
+        "not_met" => Ok(Verdict::NotMet),
+        _ => Err("judge returned neither `met` nor `not_met`".into()),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn config() -> Config {
+        Config::default()
+    }
+
     #[test]
-    fn parse_intervals_and_omissions() {
+    fn parse_intervals_modes_and_omissions() {
         for (text, seconds) in [("5s hi", 5), ("5m hi", 300), ("24h hi", 86400)] {
             assert_eq!(
                 Schedule::parse(text).unwrap(),
                 Schedule {
                     interval: Some(seconds),
-                    prompt: "hi".into()
+                    prompt: "hi".into(),
+                    judge: JudgeMode::Prompt,
                 }
             );
         }
         assert_eq!(Schedule::parse("  ").unwrap().prompt, "");
         assert_eq!(Schedule::parse("5m").unwrap().prompt, "");
         assert_eq!(Schedule::parse("check status").unwrap().interval, None);
+        assert_eq!(
+            Schedule::parse("5m --until deployment is healthy -- check deploy").unwrap(),
+            Schedule {
+                interval: Some(300),
+                prompt: "check deploy".into(),
+                judge: JudgeMode::Until("deployment is healthy".into()),
+            }
+        );
+        assert_eq!(
+            Schedule::parse("--forever keep checking").unwrap(),
+            Schedule {
+                interval: None,
+                prompt: "keep checking".into(),
+                judge: JudgeMode::Forever,
+            }
+        );
         assert_eq!(Config::default().delay_seconds, 60);
         Config::default().validate().unwrap();
         assert!(!MAINTENANCE.is_empty());
     }
+
     #[test]
-    fn invalid_and_overflow_intervals() {
+    fn invalid_intervals_modes_and_configuration() {
         for text in [
             "0s",
             "1s",
@@ -163,55 +346,170 @@ mod tests {
             "99d",
             "25h",
             "999999999999999999999999999h",
+            "--until done",
+            "--until -- task",
+            "--foreverish task",
         ] {
             assert!(Schedule::parse(text).is_err(), "{text}");
         }
         assert!(Schedule::parse(&"x".repeat(8193)).is_err());
-        assert!(Config { delay_seconds: 0 }.validate().is_err());
+        assert!(Schedule::parse(&format!("--until {} -- task", "x".repeat(8193))).is_err());
+        assert!(
+            Config {
+                delay_seconds: 0,
+                ..config()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Config {
+                failure_delay_seconds: 0,
+                ..config()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Config {
+                max_failures: 0,
+                ..config()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Config {
+                judge_model: Some(" ".into()),
+                ..config()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(serde_json::from_str::<Config>("{\"unknown\":true}").is_err());
     }
+
     #[test]
     fn no_overlap_and_exact_completion() {
-        let mut p = Policy::new(100, Some(10), 60);
+        let mut p = Policy::new(100, Some(10), &config());
         assert!(p.begin(100));
         assert!(!p.begin(100));
         p.accepted("ours".into());
         assert!(!p.begin(1000));
-        assert!(!p.complete("someone-else", 1000, true));
+        assert_eq!(
+            p.complete("someone-else", 1000, Completion::Success),
+            CompletionAction::Ignored
+        );
         assert!(!p.begin(1000));
-        assert!(p.complete("ours", 1000, true));
+        assert_eq!(
+            p.complete("ours", 1000, Completion::Success),
+            CompletionAction::Continue
+        );
         assert_eq!(p.due, 1005);
         assert!(!p.begin(1004));
         assert!(p.begin(1005));
     }
+
     #[test]
     fn self_pacing_starts_after_completion_not_ticks() {
-        let mut p = Policy::new(0, None, 60);
+        let mut p = Policy::new(0, None, &config());
         assert!(p.begin(0));
         p.accepted("a".into());
-        p.complete("a", 200, true);
+        p.complete("a", 200, Completion::Success);
         assert_eq!(p.due, 260);
         assert!(!p.begin(259));
         assert!(p.begin(260));
     }
+
     #[test]
     fn stop_racing_acceptance_keeps_cancellation_target() {
-        let mut p = Policy::new(0, Some(5), 60);
+        let mut p = Policy::new(0, Some(5), &config());
         assert!(p.begin(0));
         p.stop();
         p.accepted("late".into());
         assert_eq!(p.receipt.as_deref(), Some("late"));
         assert!(!p.begin(500));
-        p.complete("late", 500, true);
+        p.complete("late", 500, Completion::Success);
         assert!(!p.begin(1000));
     }
+
     #[test]
-    fn failed_or_missing_resync_receipt_stops_without_retry() {
-        let mut p = Policy::new(0, None, 60);
+    fn failures_back_off_reset_and_stop_at_the_budget() {
+        let mut c = config();
+        c.max_failures = 3;
+        c.failure_delay_seconds = 12;
+        let mut p = Policy::new(0, None, &c);
+        for (id, now) in [("a", 0), ("b", 12)] {
+            assert!(p.begin(now));
+            p.accepted(id.into());
+            assert_eq!(
+                p.complete(id, now, Completion::Failure),
+                CompletionAction::Continue
+            );
+            assert_eq!(p.due, now + 12);
+            assert!(!p.stopped);
+        }
+        assert_eq!(p.consecutive_failures, 2);
+        assert!(p.begin(24));
+        p.accepted("success".into());
+        p.complete("success", 24, Completion::Success);
+        assert_eq!(p.consecutive_failures, 0);
+
+        assert!(p.begin(84));
+        p.accepted("c".into());
+        p.complete("c", 84, Completion::Failure);
+        assert!(p.begin(96));
+        p.accepted("d".into());
+        p.complete("d", 96, Completion::Failure);
+        assert!(p.begin(108));
+        p.accepted("e".into());
+        assert_eq!(
+            p.complete("e", 108, Completion::Failure),
+            CompletionAction::Stopped
+        );
+        assert!(p.stopped);
+        assert_eq!(p.completed, 1);
+    }
+
+    #[test]
+    fn cancellation_stops_without_using_failure_budget() {
+        let mut p = Policy::new(0, None, &config());
         p.begin(0);
         p.accepted("a".into());
-        p.complete("a", 10, false);
+        assert_eq!(
+            p.complete("a", 10, Completion::Cancelled),
+            CompletionAction::Stopped
+        );
         assert!(p.stopped);
-        assert!(!p.begin(10000));
-        assert_eq!(p.completed, 0);
+        assert_eq!(p.consecutive_failures, 0);
+    }
+
+    #[test]
+    fn judge_is_strict_bounded_and_resets_its_failure_streak() {
+        assert_eq!(parse_verdict(" MET \n").unwrap(), Verdict::Met);
+        assert_eq!(parse_verdict("not_met").unwrap(), Verdict::NotMet);
+        assert!(parse_verdict("met because it passed").is_err());
+
+        let mut c = config();
+        c.max_judge_failures = 2;
+        let mut p = Policy::new(0, None, &c);
+        assert_eq!(
+            p.judged(Err("bad output".into())),
+            CompletionAction::Continue
+        );
+        assert_eq!(p.judge_failures, 1);
+        assert_eq!(p.judged(Ok(Verdict::NotMet)), CompletionAction::Continue);
+        assert_eq!(p.judge_failures, 0);
+        assert_eq!(p.last_verdict.as_deref(), Some("not_met"));
+        p.judged(Err("offline".into()));
+        assert_eq!(
+            p.judged(Err("still offline".into())),
+            CompletionAction::Stopped
+        );
+        assert!(
+            p.stop_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("2 consecutive times"))
+        );
     }
 }

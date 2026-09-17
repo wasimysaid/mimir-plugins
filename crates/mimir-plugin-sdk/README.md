@@ -12,7 +12,7 @@ not a host compatibility requirement.
 
 
 For short provider, live-tool, composer, service, observation, state, and replay
-recipes, see the [capability cookbook](../../docs/plugin-capabilities.md).
+recipes, see the [capability cookbook](https://github.com/wasimysaid/mimir-plugins/blob/main/docs/plugin-capabilities.md).
 
 The [template](https://github.com/wasimysaid/mimir/tree/main/crates/mimir-plugin-sdk/template) is a command plugin with state owned by its activation.
 `Plugin::activate` constructs that state. Selected handler traits borrow it for
@@ -106,6 +106,14 @@ completion; frontends do not reinterpret a string as a realtime interruption.
 Long asynchronous commands do not block TUI input or parent streaming. Command
 results remain bound to the accepting session and registration generation.
 
+
+Every descriptor declares `Availability::IdleOnly` or `Availability::Any`.
+`IdleOnly` rejects invocation while the target session has active work. `Any`
+admits the command callback during activity, which is useful for control commands
+that stop or steer owned work. Availability is only host admission policy: it is
+not a permission grant and does not change delivery semantics, registration
+ownership, or callback/resource lifetime.
+
 Prompt sections and skills follow the same ownership rule. `add_section` and
 `add_skill` return resources; `update` changes their contents through the same
 handle, and Drop withdraws them.
@@ -146,13 +154,13 @@ uses its existing OpenAI Chat Completions, OpenAI Responses, Anthropic Messages,
 or Google Generative AI adapter; no `ModelProvider` export or guest HTTP/SSE
 implementation is needed. Discovery stays in the plugin; publish updated model
 metadata and transport settings with `replace_native_models`. See the
-[native HTTP example](../../tools/plugin-live/native-provider/README.md).
+[native HTTP example](https://github.com/wasimysaid/mimir-plugins/blob/main/tools/plugin-live/native-provider/README.md).
 
 For a CLI bridge or a different protocol, use `provider_catalog::add` and export
 `ModelProvider` with `export!(Plugin, provider)`. The callback receives the
 provider-local model ID and authoritative invocation context; return both its
 event stream and terminal outcome. Update this path with `replace_models`.
-See the [process bridge](../../tools/plugin-live/provider-bridge/README.md).
+See the [process bridge](https://github.com/wasimysaid/mimir-plugins/blob/main/tools/plugin-live/provider-bridge/README.md).
 
 Both paths use the same owned catalog and qualified `provider/model` selection.
 Main Agent and auxiliary requests both resolve and execute through that catalog;
@@ -235,7 +243,7 @@ conversations. Sessions expose `snapshot`, `context_snapshot`, `subscribe`,
 snapshot. Request identities/statuses recover terminal state after missed events.
 
 `prompt` returns the accepted request identity before model execution finishes.
-Snapshots include visible messages, the latest saved plan and its lifecycle, and pending questions. Provider/model are absent when no model is configured. Such sessions can still run native tools; select a model with `configure` before requesting model work.
+Snapshots include visible messages, the latest saved plan and its lifecycle, and pending questions. Provider/model are absent when no model is configured. Such sessions can still run native tools; select a model with `configure` before requesting model work. Configuration reports provider and bare model id separately, while Model Runtime infers through qualified `provider/model` catalog ids: join them when picking an inference model outside `configure`.
 
 `decide_plan(context, plan_id, PlanDecision::Implement)` accepts the current saved
 plan and returns its request ID. `SaveAndStop` preserves it for later and starts
@@ -288,7 +296,8 @@ inference runtime. Text requests enable no tools or inherited provider
 continuation. Collection enforces a caller-supplied output byte limit and drains
 completion, preserving usage and the distinction between EndTurn and MaxTokens.
 
-The [BTW](../../plugins/btw/README.md) and [Loop](../../plugins/loop/README.md)
+The [BTW](https://github.com/wasimysaid/mimir-plugins/blob/main/plugins/btw/README.md) and
+[Loop](https://github.com/wasimysaid/mimir-plugins/blob/main/plugins/loop/README.md)
 packages demonstrate these primitives. Side answers live in private plugin state
 and existing views, not model history. Repetition uses a retained service, WASI
 clock, and the existing prompt queue—there is no separate scheduler. Long work
@@ -343,7 +352,7 @@ grant.close().await?;
 ```
 
 
-The [remote example](https://github.com/wasimysaid/mimir/tree/main/tools/plugin-live/remote)
+The [remote example](https://github.com/wasimysaid/mimir-plugins/tree/main/tools/plugin-live/remote)
 uses these resources with ordinary Cargo dependencies and native WASI P3 sockets
 to implement a small localhost web UI.
 
@@ -386,20 +395,24 @@ activation's frontend and lifetime.
 
 Current authoring contract lines are:
 
-- 2.0: `mimir:plugin-core`, `mimir:agent`, `mimir:agents`, `mimir:commands`,
+- 2.0: `mimir:plugin-core`, `mimir:agent`, `mimir:agents`,
   `mimir:host`, `mimir:mcp`, `mimir:model`, `mimir:model-provider`,
   `mimir:observations`, `mimir:prompt`, `mimir:services`, `mimir:sessions`,
-  `mimir:tools`, and `mimir:tui`;
-- 3.0: `mimir:tool-catalog`;
+  `mimir:tools`;
+- 3.0: `mimir:commands`, `mimir:tool-catalog`, and `mimir:tui`;
 - unchanged 1.0 packages: `mimir:input`, `mimir:json`, `mimir:presentation`,
   `mimir:state`, and `mimir:usage`.
 
 Plugin Core 2.0 removes guest-requested revision and defines the `CallContext`
 resource used by callback/capability signatures. Those dependent packages take
-an honest major because Component Model resource identity is nominal. Tool
-Catalog 3.0 borrows that context and carries Agent 2.0 callback resources. Tool
-Invocation 2.0 adds call-bound transient progress/output reporting. Rebuild
-current plugins; no 1.x compatibility adapters are retained.
+an honest major because Component Model resource identity is nominal. Commands
+3.0 requires an explicit invocation availability policy on every descriptor;
+its handler and registration resources move to that exact contract generation.
+TUI 3.0 records the resulting nominal registration change in composer shortcuts
+instead of mutating the 2.0 composer ABI. Tool Catalog 3.0 borrows the context and carries
+Agent 2.0 callback resources. Tool Invocation 2.0 adds call-bound transient
+progress/output reporting. Rebuild current plugins; no compatibility adapters
+are retained.
 
 For host maintainers:
 
@@ -455,7 +468,7 @@ wins each region; dropping its handle reveals the next replacement or native UI.
 
 Keep long operations in an existing retained service and refresh progress from
 that service. Closing a view does not stop the service; offer an explicit cancel
-action when appropriate. The [catalog example](https://github.com/wasimysaid/mimir/tree/main/tools/plugin-live/catalog)
+action when appropriate. The [catalog example](https://github.com/wasimysaid/mimir-plugins/tree/main/tools/plugin-live/catalog)
 shows search, settings, bar replacement, and a cancellable WASI P3 HTTP download.
 
 ### Native composer actions
@@ -466,7 +479,7 @@ conflicts are rejected and edits never submit. Shortcuts bind to a retained
 Human Command registration. Completion providers return bounded candidates
 whose edits carry the request's token; export them with `completions`. Native
 commands, modal input, and the existing suggestion UI keep priority. See the
-[composer example](../../tools/plugin-live/composer/README.md).
+[composer example](https://github.com/wasimysaid/mimir-plugins/blob/main/tools/plugin-live/composer/README.md).
 
 
 TUI contracts evolve independently of unrelated plugin capabilities.
