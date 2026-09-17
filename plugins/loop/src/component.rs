@@ -1,6 +1,6 @@
 use crate::policy::{
-    Completion, CompletionAction, Config, JudgeMode, MAINTENANCE, Policy, Schedule, iteration_text,
-    parse_verdict,
+    Completion, CompletionAction, Config, JudgeMode, JudgeReasoning, MAINTENANCE, Policy, Schedule,
+    iteration_text, parse_verdict,
 };
 use futures::lock::Mutex;
 use mimir_plugin_sdk::raw::{
@@ -132,6 +132,18 @@ async fn default_prompt() -> Result<String, String> {
     }
     Ok(text)
 }
+fn reasoning_effort(level: &JudgeReasoning) -> agent_types::ReasoningEffort {
+    match level {
+        JudgeReasoning::Off => agent_types::ReasoningEffort::Off,
+        JudgeReasoning::Minimal => agent_types::ReasoningEffort::Minimal,
+        JudgeReasoning::Low => agent_types::ReasoningEffort::Low,
+        JudgeReasoning::Medium => agent_types::ReasoningEffort::Medium,
+        JudgeReasoning::High => agent_types::ReasoningEffort::High,
+        JudgeReasoning::XHigh => agent_types::ReasoningEffort::XHigh,
+        JudgeReasoning::Max => agent_types::ReasoningEffort::Max,
+    }
+}
+
 struct Run {
     session: sessions::Session,
     policy: RefCell<Policy>,
@@ -260,9 +272,13 @@ impl Loop {
             JUDGE_MAX_TOKENS,
         );
 
-        // Thinking models charge reasoning tokens to max_tokens; a bare-word
-        // verdict needs reasoning off and a generous reply bound.
-        request.options.reasoning_effort = Some(agent_types::ReasoningEffort::Off);
+        // Thinking models charge reasoning tokens to max_tokens, so the judge
+        // needs a generous reply bound and an explicit reasoning level that
+        // defaults to off for reliable bare-word verdicts.
+        request.options.reasoning_effort = Some(match &self.config.judge_reasoning {
+            Some(level) => reasoning_effort(level),
+            None => agent_types::ReasoningEffort::Off,
+        });
         let response =
             model::collect_text(model_runtime::infer(context, &request)?, JUDGE_OUTPUT_BYTES)
                 .await?;

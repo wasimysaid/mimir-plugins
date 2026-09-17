@@ -12,6 +12,7 @@ pub struct Config {
     pub max_failures: u32,
     pub max_judge_failures: u32,
     pub judge_model: Option<String>,
+    pub judge_reasoning: Option<JudgeReasoning>,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -21,6 +22,7 @@ impl Default for Config {
             max_failures: 3,
             max_judge_failures: 3,
             judge_model: None,
+            judge_reasoning: None,
         }
     }
 }
@@ -49,6 +51,19 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// Judge reasoning effort. Kebab-case names match Model Runtime levels.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum JudgeReasoning {
+    Off,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
 }
 
 #[derive(Debug, PartialEq)]
@@ -319,6 +334,17 @@ mod tests {
         assert_eq!(
             iteration_text("check the deploy", Some("deployment is healthy")),
             "check the deploy\n\nAcceptance criterion (this loop resubmits until met): deployment is healthy"
+        );
+    }
+
+    #[test]
+    fn judge_reasoning_parses_model_runtime_levels() {
+        let config: Config =
+            serde_json::from_str(r#"{"judge_reasoning":"x-high"}"#).expect("kebab level parses");
+        assert_eq!(config.judge_reasoning, Some(JudgeReasoning::XHigh));
+        assert!(
+            serde_json::from_str::<Config>(r#"{"judge_reasoning":"turbo"}"#).is_err(),
+            "unknown reasoning levels must be rejected"
         );
     }
 

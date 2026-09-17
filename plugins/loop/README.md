@@ -48,7 +48,8 @@ Settings live under `plugins` in `~/.mimir/agent/settings.json` (global) or
     "failure_delay_seconds": 30,
     "max_failures": 3,
     "max_judge_failures": 3,
-    "judge_model": null
+    "judge_model": null,
+    "judge_reasoning": null
   }
 }}}
 ```
@@ -62,6 +63,9 @@ Settings live under `plugins` in `~/.mimir/agent/settings.json` (global) or
 - `judge_model`: optional Model Runtime catalog id (`provider/model`);
   defaults to the live session's provider and model joined into that
   qualified form.
+- `judge_reasoning`: optional Model Runtime reasoning level for the judge
+  (`off`, `minimal`, `low`, `medium`, `high`, `x-high`, `max`); defaults to
+  `off` so bare-word verdicts stay reliable on thinking models.
 - The object is strict: unknown fields and out-of-range values are rejected.
   `enabled: false` disables the plugin in either scope.
 
