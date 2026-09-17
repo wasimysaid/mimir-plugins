@@ -8,7 +8,7 @@ in the Mimir harness repository; it has no shared history with it.
 
 | Path | Contents |
 | --- | --- |
-| `plugins/` | Ten independently built example plugins, each a locked Cargo workspace with its own `[workspace]`, `mimir-plugin.toml`, `README.md`, `LICENSE` and `Cargo.lock`. |
+| `plugins/` | Three independently built plugins, each a locked Cargo workspace with its own `[workspace]`, `mimir-plugin.toml`, `README.md`, `LICENSE` and `Cargo.lock`. |
 | `tools/plugin-live/` | Live verification tooling and credential-free ACP evidence scripts, plus six guest crates (`catalog`, `composer`, `native-provider`, `provider-bridge`, `remote`, `services`). |
 | `crates/mimir-plugin-sdk/` | Vendored copy of the Mimir plugin SDK (`mimir-plugin-sdk` 0.5.0) and its `template/`. Vendored because the SDK is not published to crates.io. |
 | `docs/` | Plugin authoring contracts: `plugin-capabilities.md` (capability cookbook) and `plugin-stabilization.md` (historical stabilization ledger). |

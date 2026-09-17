@@ -36,12 +36,12 @@ There are no compatibility adapters for these breaking lines.
 | --- | --- |
 | supported HTTP provider | callback-free `native-provider` |
 | custom protocol or local CLI bridge | process-backed `provider-bridge` |
-| deferred/live tools and remote work | `catalog`, `web`, and `remote` |
+| deferred/live tools and remote work | `catalog` and `remote` |
 | child work | Agent Profiles and the host Agent Runtime |
 | recurring session work | Loop's retained service and Session Control receipts |
-| context/private replay | BTW and Plugin State |
-| observed status/UI | Sidebar, Usage, and the TUI Broker |
-| approval | Permission and the host's existing interaction |
+| context/private replay | Plugin State |
+| observed status/UI | Session Observations and the TUI Broker |
+| approval | the host's existing approval interaction |
 
 ## Providers
 
@@ -84,8 +84,7 @@ returned by `tool_catalog::suppress`; suppression is live and reversible too.
 Tool callbacks may use Host System process/network APIs or acquire an exact
 `tool_invocation` snapshot to call another plugin's tool through normal policy,
 interception, observation, and result retention. Never resolve a predecessor by
-name after admission. [`plugins/web`](../plugins/web/README.md) demonstrates
-cross-plugin invocation; [`tools/plugin-live/catalog`](../tools/plugin-live/catalog/README.md)
+name after admission. [`tools/plugin-live/catalog`](../tools/plugin-live/catalog/README.md)
 demonstrates cancellable service-backed HTTP work.
 
 During an admitted callback, use `mimir_plugin_sdk::tool_updates::{progress,
@@ -143,9 +142,8 @@ so an admitted old snapshot never switches to the reactivated callback.
 
 The maintained examples are intentionally separate and composable:
 [`Loop`](../plugins/loop/README.md) covers service cancellation, exact prompt
-receipts, and memory reconciliation; [`BTW`](../plugins/btw/README.md) covers
-bounded context plus private state and TUI; [`Sidebar`](../plugins/sidebar/README.md)
-covers observations; [`remote`](../tools/plugin-live/remote/README.md) covers
+receipts, and memory reconciliation; [`claude-code`](../plugins/claude-code/README.md) covers
+a CLI-backed provider and agent profile; [`remote`](../tools/plugin-live/remote/README.md) covers
 owned sessions. Installing/removing one must not remove another owner's effects.
 The executable installed-composition procedure is in
 [`tools/plugin-live/scenarios.json`](../tools/plugin-live/scenarios.json).

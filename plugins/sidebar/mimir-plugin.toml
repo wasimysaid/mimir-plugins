@@ -1,5 +1,0 @@
-manifest_version = 1
-id = "dev.mimir.sidebar"
-version = "0.1.0"
-artifact = "plugin.wasm"
-frontends = ["tui"]

@@ -4,10 +4,8 @@ Each directory has its own locked Cargo workspace, SDK dependency, manifest,
 license and build/install instructions. Build the production host first, then
 build and install packages without rebuilding it.
 
-Packages: [Ponytail](ponytail/README.md), [memory](memory/README.md),
-[web](web/README.md), [question](question/README.md), [multi-language lens](lens/README.md),
-[permission](permission/README.md), [sidebar](sidebar/README.md),
-[BTW](btw/README.md) and [Loop](loop/README.md).
+Packages: [claude-code](claude-code/README.md), [Loop](loop/README.md) and
+[unsloth-runner](unsloth-runner/README.md).
 
 The [Rust SDK](../crates/mimir-plugin-sdk/README.md) supplies the shared WIT
 bindings, callback exports, and JSON conversion. Its template is the starting
@@ -24,12 +22,6 @@ services; none introduces another scheduler, provider loop, or renderer.
 
 ## Composable session commands
 
-[BTW](btw/README.md) provides TUI `/btw <question>` and bare `/btw` answer
-browsing. It combines a developer-selected bounded context snapshot (last five
-messages by default, with a byte budget), independent tool-free inference,
-owner-memory history and an existing view. No whole-history read is required,
-and side Q&A never enters the main conversation.
-
 [Loop](loop/README.md) provides `/loop [interval] [prompt]`, explicit
 `--until` and `--forever` modes, `/proactive`, and `/loop stop|status`. A retained
 service, WASI monotonic clocks and ordinary receipt-based Session Control
@@ -41,7 +33,7 @@ available during active work, and explicit stop cancels only its own receipt.
 Omitted intervals use a safe completion-paced delay; omitted prompts use
 workspace `loop.md` or plugin maintenance guidance.
 
-Both use non-owning `current`, not an owning `open`. Last-owner close stops
+Loop uses non-owning `current`, not an owning `open`. Last-owner close stops
 session-live work and discards memory; detaching one frontend need not close
 the last owner. Saved-session reopen does not restart repetition. See each
 package for exact configuration, revision behavior and build commands. Include

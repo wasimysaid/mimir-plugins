@@ -1,4 +1,0 @@
-manifest_version = 1
-id = "dev.mimir.memory"
-version = "0.1.0"
-artifact = "plugin.wasm"

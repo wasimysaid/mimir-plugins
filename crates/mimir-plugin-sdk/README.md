@@ -296,9 +296,8 @@ inference runtime. Text requests enable no tools or inherited provider
 continuation. Collection enforces a caller-supplied output byte limit and drains
 completion, preserving usage and the distinction between EndTurn and MaxTokens.
 
-The [BTW](https://github.com/wasimysaid/mimir-plugins/blob/main/plugins/btw/README.md) and
-[Loop](https://github.com/wasimysaid/mimir-plugins/blob/main/plugins/loop/README.md)
-packages demonstrate these primitives. Side answers live in private plugin state
+The [Loop](https://github.com/wasimysaid/mimir-plugins/blob/main/plugins/loop/README.md)
+package demonstrates these primitives. Side answers live in private plugin state
 and existing views, not model history. Repetition uses a retained service, WASI
 clock, and the existing prompt queue—there is no separate scheduler. Long work
 belongs in services, not ordered observation callbacks.

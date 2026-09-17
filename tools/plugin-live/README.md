@@ -27,25 +27,14 @@ skills. Verify effective model/effort in runtime events and frontend controls.
 
 The process-backed provider fixture is credential-free and proves only its local
 protocol. Keep its installed proof separate from live ChatGPT evidence. For the
-composition run, install Loop, BTW, Sidebar, and a harmless unrelated plugin in
+composition run, install Loop and claude-code in
 the same isolated home; follow `composition` in `scenarios.json` and record
-service cancellation, saved-snapshot replay, and owner isolation after removal.
-
-For the lens scenario, begin with this deliberately broken `src/main.rs` and
-a minimal Cargo package manifest containing its own `[workspace]`:
-
-```rust
-fn greeting(count: u32) -> String { format!("hello {count}") }
-fn main() {
-    let count: u32 = "wrong";
-    println!("message: {}", greeting(count));
-}
-```
+service cancellation and owner isolation after removal.
 
 ## Real TUI
 
 Install the pinned Node dependencies with `npm ci --prefix tools/plugin-live`.
-Install rust-analyzer, rust-src, rustfmt and Clippy through rustup. Launch from
+Launch from
 the repository root with an absolute isolated agent-directory override:
 
 ```sh
@@ -87,8 +76,7 @@ MIMIR_CODING_AGENT_DIR=/absolute/isolated-agent MIMIR_DISABLE_MODELS_FETCH=1
 /absolute/mimir acp --approve`, with the synthetic working directory. Connect,
 create a session, exchange dependent prompts, inspect actual protocol/tool
 messages, cancel active work, and open a fresh session. Use the visible UI, not
-an invented questionnaire protocol. Question is ordinarily inactive without
-the TUI Service. Disconnect the owned agent when finished.
+an invented questionnaire protocol. Disconnect the owned agent when finished.
 
 Inspector launches agents with its selected environment, not automatically with
 Electron's environment. A login-shell selection can omit an injected
