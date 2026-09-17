@@ -45,6 +45,14 @@ wasm-tools validate plugins/claude-code/target/package/plugin.wasm
 mimir plugin install plugins/claude-code/target/package
 ```
 
+The plugin contributes the `claude-code` subagent profile to Mimir's Agent
+Runtime during activation, so installing the package is all it takes: the
+profile appears as a launchable subagent (bound to `claude-bridge/sonnet`)
+whenever the plugin is enabled and its requirements resolve. The profile
+contribution requires a Mimir host that serves the Agent Runtime to
+runtime-scoped plugins; on older hosts the plugin reports a missing
+`mimir.agent-runtime` service and stays inactive.
+
 `mimir plugin check plugins/claude-code/target/package` reports contract
 problems without activating the plugin. Remove it with
 `mimir plugin remove dev.mimir.claude-code`.
@@ -52,7 +60,8 @@ problems without activating the plugin. Remove it with
 ## Selecting the models
 
 The `claude-code` profile binds itself to `claude-bridge/sonnet`; delegation
-needs no configuration. To run the main agent on the bridge as well, select
+needs no further configuration (the profile is contributed during plugin
+activation). To run the main agent on the bridge as well, select
 the provider in global `settings.json`:
 
 ```json

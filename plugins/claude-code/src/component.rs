@@ -1,7 +1,8 @@
 //! WASM-side glue and turn engine. The plugin registers the `claude-bridge`
-//! provider during activation; the `claude-code` subagent profile ships as a
-//! Mimir agent definition bound to `claude-bridge/sonnet`, so it is offered
-//! only while that provider resolves. The provider callback drives one
+//! provider during activation and contributes the `claude-code` subagent
+//! profile to Mimir's Agent Runtime in the same activation; the profile is
+//! bound to `claude-bridge/sonnet`, so it is offered only while that
+//! provider resolves. The provider callback drives one
 //! Claude Code process per Mimir turn:
 //!
 //! * a fresh turn converts Mimir's authoritative history into `stream-json`
@@ -21,9 +22,12 @@ use crate::convert::{
 };
 use crate::events::{self, MimirEvent, Usage};
 use crate::models;
+use crate::profile;
 use futures::FutureExt;
 use mimir_plugin_sdk::raw::agent_types as ai;
-use mimir_plugin_sdk::raw::{model_runtime, plugin_runtime, process, provider_catalog};
+use mimir_plugin_sdk::raw::{
+    agent_runtime, model_runtime, plugin_runtime, process, provider_catalog,
+};
 use mimir_plugin_sdk::wit_bindgen::{
     FutureReader, FutureWriter, StreamReader, StreamResult, StreamWriter,
 };
@@ -564,6 +568,32 @@ async fn probe_program(context: &CallContext, program: &str, args: &[&str]) -> O
     Some(String::from_utf8_lossy(&text).trim().to_string())
 }
 
+/// The `claude-code` subagent profile contributed to Mimir's Agent Runtime
+/// during activation: host defaults everywhere except the identity, model
+/// binding, and guidance from the `profile` module.
+fn subagent_profile() -> agent_runtime::Profile {
+    agent_runtime::Profile {
+        name: profile::NAME.to_string(),
+        description: profile::DESCRIPTION.to_string(),
+        instructions: profile::INSTRUCTIONS.to_string(),
+        allowed_tools: None,
+        denied_tools: Vec::new(),
+        mcp_servers: Vec::new(),
+        model_class: Some(profile::MODEL_CLASS.to_string()),
+        reasoning_level: None,
+        timeout_seconds: None,
+        skills: Vec::new(),
+        background: agent_runtime::BackgroundHint::Either,
+        isolation: agent_runtime::Isolation::SharedWorkspace,
+        requirements: agent_runtime::Requirements {
+            tools: Vec::new(),
+            skills: Vec::new(),
+            mcp_servers: Vec::new(),
+            trusted_project: false,
+        },
+    }
+}
+
 impl Plugin for ClaudeCodePlugin {
     async fn activate(context: &CallContext) -> Result<Self, String> {
         let claude = probe_program(context, "claude", &["--version"]).await;
@@ -587,6 +617,13 @@ impl Plugin for ClaudeCodePlugin {
                 })
                 .collect();
             let registration = provider_catalog::add("claude-bridge".into(), catalog).await?;
+            if let Err(error) = agent_runtime::contribute_profile(&subagent_profile()) {
+                let _ = context.emit_diagnostic(
+                    plugin_runtime::Severity::Warning,
+                    "claude-code.profile",
+                    &format!("claude-code subagent profile was not contributed: {error}"),
+                );
+            }
             Ok(Self {
                 _registration: Some(registration),
                 engine: Rc::default(),
