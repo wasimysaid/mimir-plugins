@@ -1,6 +1,6 @@
 use crate::policy::{
     Completion, CompletionAction, Config, JudgeMode, JudgeReasoning, MAINTENANCE, Policy, Schedule,
-    iteration_text, parse_verdict,
+    iteration_text, parse_verdict, verification_text,
 };
 use futures::lock::Mutex;
 use mimir_plugin_sdk::raw::{
@@ -161,6 +161,70 @@ struct Loop {
     gate: Mutex<()>,
     _command: human_commands::Registration,
 }
+/// Event stream from one Session Control subscription.
+type EventStream = mimir_plugin_sdk::wit_bindgen::rt::async_support::StreamReader<sessions::Event>;
+
+/// Wait for one exact receipt's completion on the shared event stream,
+/// correlating root run output with its matching completion. Unrelated
+/// completions clear the candidate; resync revalidates the receipt before
+/// continuing rather than judging unrelated output.
+async fn await_turn(
+    context: &CallContext,
+    run: &Run,
+    events: &mut EventStream,
+    id: &str,
+) -> Result<(Completion, Option<Result<String, String>>), String> {
+    let mut root_output: Option<Result<String, String>> = None;
+    loop {
+        let (status, batch) = events.read(Vec::with_capacity(32)).await;
+        for event in batch {
+            match event {
+                sessions::Event::Observation(observation)
+                    if observation.source.agent_id == observation.source.session_id
+                        && observation.source.parent_agent_id.is_none() =>
+                {
+                    if let observations::Event::RunComplete(completion) = observation.event {
+                        root_output = Some(message_text(&completion.message));
+                    }
+                }
+                sessions::Event::Completed(completion) => {
+                    if completion.request_id != id {
+                        root_output = None;
+                        continue;
+                    }
+                    let outcome = if completion.error.is_some() || completion.stop_reason == "error"
+                    {
+                        Completion::Failure
+                    } else if matches!(completion.stop_reason.as_str(), "cancelled" | "interrupted")
+                    {
+                        Completion::Cancelled
+                    } else {
+                        Completion::Success
+                    };
+                    return Ok((outcome, root_output.take()));
+                }
+                sessions::Event::Resync => {
+                    root_output = None;
+                    let snapshot = run.session.snapshot(context).await?;
+                    match snapshot
+                        .requests
+                        .iter()
+                        .find(|r| r.id == id)
+                        .map(|r| r.status)
+                    {
+                        Some(sessions::RequestStatus::Queued | sessions::RequestStatus::Running) => {}
+                        Some(_) | None => return Err("Loop receipt/output correlation was lost during event resync; stopped rather than judging unrelated output or risking duplicate submission. Use /loop stop.".into()),
+                    }
+                }
+                _ => {}
+            }
+        }
+        if matches!(status, mimir_plugin_sdk::wit_bindgen::StreamResult::Dropped) {
+            return Err("Session event stream closed; repetition stopped".into());
+        }
+    }
+}
+
 impl Loop {
     async fn stop(&self, context: &CallContext) -> Result<String, String> {
         let run = self.run.borrow().clone();
@@ -285,13 +349,82 @@ impl Loop {
         parse_verdict(&response.text)
     }
 
+    /// Submit and await one tool-backed verification turn for the condition.
+    /// Returns the output to judge, or None when no verdict can be produced:
+    /// the loop stopped, the turn was cancelled, or the turn failed with
+    /// failure budget remaining. Fatal stream/correlation errors propagate.
+    async fn verification_turn(
+        &self,
+        context: &CallContext,
+        run: &Run,
+        events: &mut EventStream,
+        condition: &str,
+    ) -> Result<Option<Result<String, String>>, String> {
+        {
+            let _gate = self.gate.lock().await;
+            if !run.policy.borrow_mut().begin_follow_up() {
+                return Ok(None);
+            }
+            let id = run
+                .session
+                .prompt(
+                    context,
+                    sessions::Input {
+                        text: verification_text(condition),
+                        images: vec![],
+                        skills: vec![],
+                    },
+                    sessions::Delivery::FollowUp,
+                )
+                .await?;
+            run.policy.borrow_mut().accepted(id.clone());
+            save_receipt(Some(&id))?;
+        }
+        if run.policy.borrow().stopped {
+            return Ok(None);
+        }
+        let id = run
+            .policy
+            .borrow()
+            .receipt
+            .clone()
+            .ok_or("Missing verification receipt")?;
+        let (outcome, root) = await_turn(context, run, events, &id).await?;
+        let action = run
+            .policy
+            .borrow_mut()
+            .settled_verification(&id, now(), outcome);
+        save_receipt(None)?;
+        match outcome {
+            Completion::Cancelled => Ok(None),
+            Completion::Failure => {
+                if action == CompletionAction::Stopped {
+                    return Err(run
+                        .policy
+                        .borrow()
+                        .stop_reason
+                        .clone()
+                        .unwrap_or_else(|| "iteration failure budget exhausted".into()));
+                }
+                *run.status.borrow_mut() = format!(
+                    "Verification failed; retrying after backoff ({}/{})",
+                    run.policy.borrow().consecutive_failures,
+                    self.config.max_failures
+                );
+                Ok(None)
+            }
+            Completion::Success => Ok(Some(root.unwrap_or_else(|| {
+                Err("verification completed without a correlated root run output".into())
+            }))),
+        }
+    }
+
     async fn repeat(&self, context: &CallContext, run: &Run) -> Result<(), String> {
         // Root run-complete and receipt completion share this ordered stream. The
         // host drains observations before publishing Completed, so the last root
         // output consumed at our exact receipt belongs to that receipt. Every
         // unrelated completion clears the candidate.
         let mut events = run.session.subscribe()?;
-        let mut root_output: Option<Result<String, String>> = None;
         loop {
             if run.policy.borrow().stopped {
                 return Ok(());
@@ -333,105 +466,60 @@ impl Loop {
                 .clone()
                 .ok_or("Missing loop receipt")?;
             *run.status.borrow_mut() = "Waiting for its exact request completion".into();
-            'completion: loop {
-                let (status, batch) = events.read(Vec::with_capacity(32)).await;
-                for event in batch {
-                    match event {
-                        sessions::Event::Observation(observation)
-                            if observation.source.agent_id == observation.source.session_id
-                                && observation.source.parent_agent_id.is_none() =>
-                        {
-                            if let observations::Event::RunComplete(completion) = observation.event
-                            {
-                                root_output = Some(message_text(&completion.message));
-                            }
-                        }
-                        sessions::Event::Completed(completion) => {
-                            if completion.request_id != id {
-                                root_output = None;
-                                continue;
-                            }
-                            let outcome = if completion.error.is_some()
-                                || completion.stop_reason == "error"
-                            {
-                                Completion::Failure
-                            } else if matches!(
-                                completion.stop_reason.as_str(),
-                                "cancelled" | "interrupted"
-                            ) {
-                                Completion::Cancelled
-                            } else {
-                                Completion::Success
-                            };
-                            let action = run.policy.borrow_mut().complete(&id, now(), outcome);
-                            save_receipt(None)?;
-                            match outcome {
-                                Completion::Failure => {
-                                    if action == CompletionAction::Stopped {
-                                        return Err(run
-                                            .policy
-                                            .borrow()
-                                            .stop_reason
-                                            .clone()
-                                            .unwrap_or_else(|| {
-                                                "iteration failure budget exhausted".into()
-                                            }));
-                                    }
-                                    *run.status.borrow_mut() = format!(
-                                        "Iteration failed; retrying after backoff ({}/{})",
-                                        run.policy.borrow().consecutive_failures,
-                                        self.config.max_failures
-                                    );
-                                }
-                                Completion::Cancelled => return Ok(()),
-                                Completion::Success => {
-                                    if run.condition.is_some() {
-                                        *run.status.borrow_mut() =
-                                            "Judging exact iteration output".into();
-                                        let verdict = self
-                                            .judge(
-                                                context,
-                                                run,
-                                                root_output.take().unwrap_or_else(|| {
-                                                    Err("matching completion had no correlated root run output".into())
-                                                }),
-                                            )
-                                            .await;
-                                        if run.policy.borrow_mut().judged(verdict)
-                                            == CompletionAction::Stopped
-                                        {
-                                            let policy = run.policy.borrow();
-                                            if policy.last_verdict.as_deref() != Some("met") {
-                                                return Err(policy
-                                                    .stop_reason
-                                                    .clone()
-                                                    .unwrap_or_else(|| {
-                                                        "completion judge failure budget exhausted"
-                                                            .into()
-                                                    }));
-                                            }
-                                            return Ok(());
-                                        }
-                                    }
-                                    *run.status.borrow_mut() =
-                                        "Waiting for next monotonic deadline".into();
-                                }
-                            }
-                            break 'completion;
-                        }
-                        sessions::Event::Resync => {
-                            root_output = None;
-                            let snapshot = run.session.snapshot(context).await?;
-                            match snapshot.requests.iter().find(|r| r.id == id).map(|r| r.status) {
-                                Some(sessions::RequestStatus::Queued | sessions::RequestStatus::Running) => {}
-                                Some(_) | None => return Err("Loop receipt/output correlation was lost during event resync; stopped rather than judging unrelated output or risking duplicate submission. Use /loop stop.".into()),
-                            }
-                        }
-                        _ => {}
+            let (outcome, root) = await_turn(context, run, &mut events, &id).await?;
+            let action = run.policy.borrow_mut().complete(&id, now(), outcome);
+            save_receipt(None)?;
+            match outcome {
+                Completion::Failure => {
+                    if action == CompletionAction::Stopped {
+                        return Err(run
+                            .policy
+                            .borrow()
+                            .stop_reason
+                            .clone()
+                            .unwrap_or_else(|| "iteration failure budget exhausted".into()));
                     }
+                    *run.status.borrow_mut() = format!(
+                        "Iteration failed; retrying after backoff ({}/{})",
+                        run.policy.borrow().consecutive_failures,
+                        self.config.max_failures
+                    );
                 }
-                if matches!(status, mimir_plugin_sdk::wit_bindgen::StreamResult::Dropped) {
-                    return Err("Session event stream closed; repetition stopped".into());
+                Completion::Cancelled => return Ok(()),
+                Completion::Success => {
+                    if let Some(condition) = run.condition.as_deref() {
+                        let output = if self.config.verify_turn {
+                            *run.status.borrow_mut() =
+                                "Running an independent tool-backed verification turn".into();
+                            match self
+                                .verification_turn(context, run, &mut events, condition)
+                                .await?
+                            {
+                                Some(output) => output,
+                                None => continue,
+                            }
+                        } else {
+                            root.unwrap_or_else(|| {
+                                Err("matching completion had no correlated root run output".into())
+                            })
+                        };
+                        *run.status.borrow_mut() = if self.config.verify_turn {
+                            "Judging verification output".into()
+                        } else {
+                            "Judging exact iteration output".into()
+                        };
+                        let verdict = self.judge(context, run, output).await;
+                        if run.policy.borrow_mut().judged(verdict) == CompletionAction::Stopped {
+                            let policy = run.policy.borrow();
+                            if policy.last_verdict.as_deref() != Some("met") {
+                                return Err(policy.stop_reason.clone().unwrap_or_else(|| {
+                                    "completion judge failure budget exhausted".into()
+                                }));
+                            }
+                            return Ok(());
+                        }
+                    }
+                    *run.status.borrow_mut() = "Waiting for next monotonic deadline".into();
                 }
             }
         }

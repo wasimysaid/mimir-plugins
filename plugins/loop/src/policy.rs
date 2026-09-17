@@ -13,6 +13,7 @@ pub struct Config {
     pub max_judge_failures: u32,
     pub judge_model: Option<String>,
     pub judge_reasoning: Option<JudgeReasoning>,
+    pub verify_turn: bool,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -23,6 +24,7 @@ impl Default for Config {
             max_judge_failures: 3,
             judge_model: None,
             judge_reasoning: None,
+            verify_turn: false,
         }
     }
 }
@@ -220,6 +222,17 @@ impl Policy {
         self.admitting = false;
         self.receipt = Some(receipt);
     }
+
+    /// Admit a follow-up verification turn. Unlike `begin`, this ignores the
+    /// next due time and does not count as an iteration submission; the turn
+    /// follows the just-settled iteration immediately.
+    pub fn begin_follow_up(&mut self) -> bool {
+        if self.stopped || self.admitting || self.receipt.is_some() {
+            return false;
+        }
+        self.admitting = true;
+        true
+    }
     pub fn stop(&mut self) {
         self.stop_with_reason("stopped explicitly");
     }
@@ -242,19 +255,7 @@ impl Policy {
                 self.stop_with_reason("iteration was cancelled or interrupted");
                 CompletionAction::Stopped
             }
-            Completion::Failure => {
-                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-                if self.consecutive_failures >= self.max_failures {
-                    self.stop_with_reason(format!(
-                        "iteration failed {} consecutive times",
-                        self.consecutive_failures
-                    ));
-                    CompletionAction::Stopped
-                } else {
-                    self.due = now.saturating_add(self.failure_delay);
-                    CompletionAction::Continue
-                }
-            }
+            Completion::Failure => self.failure_streak(now),
             Completion::Success => {
                 self.completed = self.completed.saturating_add(1);
                 self.consecutive_failures = 0;
@@ -269,6 +270,47 @@ impl Policy {
             }
         }
     }
+    /// Count one failed acceptance-cycle turn against the shared budget.
+    fn failure_streak(&mut self, now: u64) -> CompletionAction {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.consecutive_failures >= self.max_failures {
+            self.stop_with_reason(format!(
+                "iteration failed {} consecutive times",
+                self.consecutive_failures
+            ));
+            CompletionAction::Stopped
+        } else {
+            self.due = now.saturating_add(self.failure_delay);
+            CompletionAction::Continue
+        }
+    }
+
+    /// Settle a follow-up verification turn without counting another
+    /// completed iteration. Failures share the iteration budget; success
+    /// only resets the streak and leaves the next due time in place.
+    pub fn settled_verification(
+        &mut self,
+        receipt: &str,
+        now: u64,
+        completion: Completion,
+    ) -> CompletionAction {
+        if self.receipt.as_deref() != Some(receipt) {
+            return CompletionAction::Ignored;
+        }
+        self.receipt = None;
+        match completion {
+            Completion::Cancelled => {
+                self.stop_with_reason("verification was cancelled or interrupted");
+                CompletionAction::Stopped
+            }
+            Completion::Failure => self.failure_streak(now),
+            Completion::Success => {
+                self.consecutive_failures = 0;
+                CompletionAction::Continue
+            }
+        }
+    }
+
     pub fn judged(&mut self, result: Result<Verdict, String>) -> CompletionAction {
         match result {
             Ok(Verdict::Met) => {
@@ -320,6 +362,16 @@ pub fn iteration_text(prompt: &str, acceptance: Option<&str>) -> String {
     }
 }
 
+/// Compose the submitted verification turn.
+///
+/// The verification turn runs with the session's tools and gathers its own
+/// evidence; its output is what the tool-free judge classifies.
+pub fn verification_text(condition: &str) -> String {
+    format!(
+        "Independently verify this acceptance criterion using the session's tools, and report the concrete evidence you gathered. Do not trust earlier reports; check reality.\n\nAcceptance criterion: {condition}"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -346,6 +398,47 @@ mod tests {
             serde_json::from_str::<Config>(r#"{"judge_reasoning":"turbo"}"#).is_err(),
             "unknown reasoning levels must be rejected"
         );
+    }
+
+    #[test]
+    fn verification_turn_settles_without_counting_an_iteration() {
+        let mut policy = Policy::new(100, Some(300), &config());
+        assert!(policy.begin(100));
+        policy.accepted("one".into());
+        assert_eq!(
+            policy.complete("one", 110, Completion::Success),
+            CompletionAction::Continue
+        );
+        assert!(policy.begin_follow_up());
+        policy.accepted("verify".into());
+        assert!(!policy.begin_follow_up(), "one follow-up at a time");
+        assert_eq!(
+            policy.settled_verification("verify", 120, Completion::Failure),
+            CompletionAction::Continue
+        );
+        assert_eq!(policy.consecutive_failures, 1);
+        assert_eq!(policy.due, 120 + config().failure_delay_seconds);
+        assert_eq!(policy.completed, 1);
+        assert!(policy.begin_follow_up());
+        policy.accepted("verify2".into());
+        assert_eq!(
+            policy.settled_verification("verify2", 140, Completion::Success),
+            CompletionAction::Continue
+        );
+        assert_eq!(policy.consecutive_failures, 0);
+        assert_eq!(policy.due, 120 + config().failure_delay_seconds);
+        assert!(policy.begin_follow_up());
+        policy.accepted("verify3".into());
+        assert_eq!(
+            policy.settled_verification("verify3", 160, Completion::Cancelled),
+            CompletionAction::Stopped
+        );
+        assert!(policy.stopped);
+    }
+
+    #[test]
+    fn verification_text_states_the_criterion() {
+        assert!(verification_text("tests pass").contains("Acceptance criterion: tests pass"));
     }
 
     #[test]

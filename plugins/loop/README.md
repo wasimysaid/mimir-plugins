@@ -17,7 +17,9 @@ inference — with no host scheduler or special-case command API.
   against that exact iteration's output. `met` stops the loop by itself;
   `not_met` schedules the next iteration. Every `--until` submission includes
   the condition as an acceptance line, so the agent works toward it; judge
-  verdicts never enter session history.
+  verdicts never enter session history. With `verify_turn` enabled in
+  configuration, one extra tool-backed verification turn runs first and the
+  judge classifies its independently gathered output.
 - `/loop 10m --forever inspect new CI failures` — no judging; repeats until
   `/loop stop`.
 - `/loop` or `/loop 5m` with no prompt reads workspace-root `loop.md` once; if
@@ -49,7 +51,8 @@ Settings live under `plugins` in `~/.mimir/agent/settings.json` (global) or
     "max_failures": 3,
     "max_judge_failures": 3,
     "judge_model": null,
-    "judge_reasoning": null
+    "judge_reasoning": null,
+    "verify_turn": false
   }
 }}}
 ```
@@ -66,6 +69,11 @@ Settings live under `plugins` in `~/.mimir/agent/settings.json` (global) or
 - `judge_reasoning`: optional Model Runtime reasoning level for the judge
   (`off`, `minimal`, `low`, `medium`, `high`, `x-high`, `max`); defaults to
   `off` so bare-word verdicts stay reliable on thinking models.
+- `verify_turn` (default `false`): after each successful iteration, submit one
+  extra tool-backed FollowUp turn that independently verifies the acceptance
+  criterion with the session's tools; the judge then classifies that turn's
+  output instead of the iteration's. Verification failures share the
+  `max_failures` budget and cancellation stops the loop.
 - The object is strict: unknown fields and out-of-range values are rejected.
   `enabled: false` disables the plugin in either scope.
 
