@@ -634,6 +634,7 @@ impl Plugin for Unsloth {
             description: "List this session's Unsloth background jobs".into(),
             aliases: vec![],
             argument: human_commands::Argument::None,
+            availability: human_commands::Availability::Any,
             order: 40,
         })?;
         Ok(Self {
