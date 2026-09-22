@@ -4,7 +4,8 @@ Each directory has its own locked Cargo workspace, SDK dependency, manifest,
 license and build/install instructions. Build the production host first, then
 build and install packages without rebuilding it.
 
-Packages: [claude-code](claude-code/README.md), [Loop](loop/README.md) and
+Packages: [claude-code](claude-code/README.md), [Loop](loop/README.md),
+[model-fallback](model-fallback/README.md) and
 [unsloth-runner](unsloth-runner/README.md).
 
 The [Rust SDK](../crates/mimir-plugin-sdk/README.md) supplies the shared WIT
