@@ -106,6 +106,18 @@ commands, modal input, and its existing suggestion UI.
 See [`tools/plugin-live/composer`](../tools/plugin-live/composer/README.md).
 It deliberately does not replace the editor or install a global key listener.
 
+For a temporary input-area interaction, contribute a `View` with
+`ViewExtent::Composer`, then `present` it. The host suspends its editor without
+rewriting the draft and restores it on dismissal or owner recovery. Refresh the
+same scene for loading/result states; the host owns bounded growth and scrolling.
+Use command `Argument::Optional("question")` metadata for the native gray
+`[question]` hint, not a completion provider or an edit that inserts hint text.
+
+[`plugins/btw`](../plugins/btw/README.md) combines this surface with a bounded
+`session.context_snapshot` and independent Model Runtime inference. Side work
+runs in a retained service with its own context; dismissal awaits `stop`, and
+neither question nor answer is submitted into main history.
+
 ## Reload installed plugins
 
 After installing, removing, enabling, disabling, or changing configuration, run

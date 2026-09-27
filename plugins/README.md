@@ -4,8 +4,8 @@ Each directory has its own locked Cargo workspace, SDK dependency, manifest,
 license and build/install instructions. Build the production host first, then
 build and install packages without rebuilding it.
 
-Packages: [claude-code](claude-code/README.md), [Loop](loop/README.md) and
-[unsloth-runner](unsloth-runner/README.md).
+Packages: [claude-code](claude-code/README.md), [Loop](loop/README.md),
+[/btw](btw/README.md) and [unsloth-runner](unsloth-runner/README.md).
 
 The [Rust SDK](../crates/mimir-plugin-sdk/README.md) supplies the shared WIT
 bindings, callback exports, and JSON conversion. Its template is the starting
@@ -19,6 +19,14 @@ The concise [capability cookbook](../docs/plugin-capabilities.md) maps providers
 live tools, composer actions, profiles, services, observations, state, and
 replay to maintained SDK-only examples. These packages compose through host
 services; none introduces another scheduler, provider loop, or renderer.
+
+## Temporary composer views
+
+[/btw](btw/README.md) asks an independent side question using the main session's
+bounded context and selected model, without appending to its history. It uses the
+general `ViewExtent::Composer` surface: compact loading, a scrollable answer in
+the same location, and Escape restoration with awaited inference cancellation.
+Command argument metadata supplies the native composer's gray `[question]` hint.
 
 ## Composable session commands
 
