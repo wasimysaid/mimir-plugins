@@ -30,7 +30,7 @@ from PIL import Image, ImageDraw, ImageFont
 MARKER = 'MAIN_CONTEXT_CEDAR_9f7342'
 MAIN_ANSWER = 'MAIN_ACK_CEDAR_9f7342'
 QUESTION = 'SIDE_QUESTION_82d1: What was the main marker?'
-ANSWER = 'SIDE_ANSWER_82d1: The main marker is ' + MARKER + '.'
+ANSWER = '**SIDE_ANSWER_82d1**: The main marker is ' + MARKER + '.\n\n- **Decision:** Keep the main task separate.\n- Read `src/main.rs`; do not execute tools.'
 CANCEL = 'SIDE_CANCEL_639a: Hold this request.'
 EDITOR = 'SIDE_EDITOR_47af: Repeat the main marker.'
 EDITOR_ANSWER = 'EDITOR_ANSWER_47af: ' + MARKER
@@ -228,7 +228,10 @@ def main():
         respond(main_request, MAIN_ANSWER)
         wait_for(MAIN_ANSWER)
         capture('04-main-seeded')
-        send('/btw ' + QUESTION + '\r')
+        send('/btw\r')
+        wait_for('Enter to ask')
+        capture('04b-question-editor')
+        send(QUESTION + '\r')
         side = take(QUESTION)
         messages = side[0]['body']['messages']
         assert MARKER in json.dumps(messages) and MAIN_ANSWER in json.dumps(messages), messages
@@ -241,9 +244,21 @@ def main():
         checks.append({'name': 'independent_tool_free_side_thread'})
         wait_for('Answering')
         assert MAIN_ANSWER in text(), 'Composer view obscured main transcript'
+        loading_row = next(line for line in screen.display if 'Answering' in line)
+        assert loading_row.strip().split('Answering')[0].strip(), 'Loading needs a visible thinking glyph'
+        question_row = next(i for i, line in enumerate(screen.display) if QUESTION in line)
+        assert screen.display[question_row].index('/btw') >= 2, 'Panel needs left padding'
+        assert any('─' * 20 in line for line in screen.display[:question_row]), 'Missing separator above panel'
+        assert not screen.display[-1].strip(), 'Panel controls must not touch the bottom edge'
         capture('05-loading')
         respond(side, ANSWER)
         wait_for('SIDE_ANSWER_82d1')
+        assert '[follow-up]' not in text() and 'Enter to follow up' not in text()
+        assert '**' not in text() and '`src/main.rs`' not in text(), 'Markdown source leaked into answer'
+        bold_row = next(i for i, line in enumerate(screen.display) if 'SIDE_ANSWER_82d1' in line)
+        bold_x = screen.display[bold_row].index('SIDE_ANSWER_82d1')
+        assert screen.buffer[bold_row][bold_x].bold, 'Markdown emphasis was not rendered'
+        checks.append({'name': 'markdown_spacing_separator_and_no_followup_field'})
         capture('06-answer-wide')
         main_row = next(i for i, line in enumerate(screen.display) if MAIN_ANSWER in line)
         answer_row = next(i for i, line in enumerate(screen.display) if 'SIDE_ANSWER_82d1' in line)
@@ -257,14 +272,16 @@ def main():
         assert 'SIDE_ANSWER_82d1' not in text(), text()
         capture('08-restored')
         send('/btw\r')
-        wait_for('[follow-up]')
-        send('SIDE_FOLLOWUP_RETAINED: What did you just answer?\r')
+        wait_for('SIDE_ANSWER_82d1')
+        assert '[follow-up]' not in text()
+        send('\x1b')
+        send('/btw SIDE_FOLLOWUP_RETAINED: What did you just answer?\r')
         follow_side = take('SIDE_FOLLOWUP_RETAINED')
         follow_body = follow_side[0]['body']
         assert follow_body['session_id'] == side_id
         assert follow_body['prompt_cache_key'] == side_body['prompt_cache_key']
         assert follow_body['messages'][:len(messages)] == messages
-        assert ANSWER in json.dumps(follow_body['messages'])
+        assert any(m.get('role') == 'assistant' and m.get('content') == ANSWER for m in follow_body['messages'])
         respond(follow_side, 'SIDE_RETAINED_OK')
         wait_for('SIDE_RETAINED_OK')
         capture('08b-resumed-followup')
@@ -284,9 +301,10 @@ def main():
         checks.append({'name': 'escape_cancels_inference_and_restores', 'http_closed': True})
         send('/btw\r')
         wait_for('Cancelled.')
-        capture('11-bare-editor')
-        send('\x7f' * len(CANCEL))
-        send(EDITOR + '\r')
+        capture('11-reopened-cancelled')
+        assert '[follow-up]' not in text()
+        send('\x1b')
+        send('/btw ' + EDITOR + '\r')
         edited = take(EDITOR)
         assert CANCEL not in json.dumps(edited[0]['body']), 'Cancelled question entered side history'
         assert edited[0]['body']['session_id'] == cancelled[0]['body']['session_id']
@@ -296,13 +314,15 @@ def main():
         # Cross the early side-thread budget without approaching the model window.
         bulk_answers = []
         for index in range(4):
-            send(f'SIDE_BULK_{index}: Retain these details.\r')
+            send('\x1b')
+            send(f'/btw SIDE_BULK_{index}: Retain these details.\r')
             bulk = take(f'SIDE_BULK_{index}')
             answer = f'SIDE_BULK_ANSWER_{index}: ' + ('reference detail ' * 750)
             bulk_answers.append(answer)
             respond(bulk, answer)
-            wait_for('[follow-up]')
-        send('SIDE_COMPACT: What should we remember?\r')
+            wait_for(f'SIDE_BULK_ANSWER_{index}')
+        send('\x1b')
+        send('/btw SIDE_COMPACT: What should we remember?\r')
         summary = take('Summarize this conversation')
         assert summary[0]['body']['session_id'] != edited[0]['body']['session_id']
         assert not summary[0]['body'].get('tools')
@@ -356,9 +376,7 @@ def main():
         respond(busy_main, 'MAIN_BUSY_DONE_917a')
         wait_for('MAIN_BUSY_DONE_917a')
         checks.append({'name': 'side_question_during_main_inference', 'main_cancelled': False})
-        send('/btw\r')
-        wait_for('[follow-up]')
-        send('SIDE_FROZEN_548a: Continue our side thread.\r')
+        send('/btw SIDE_FROZEN_548a: Continue our side thread.\r')
         frozen = take('SIDE_FROZEN_548a')
         assert frozen[0]['body']['session_id'] == busy_side[0]['body']['session_id']
         assert 'MAIN_BUSY_DONE_917a' not in json.dumps(frozen[0]['body']), 'Side seed unexpectedly refreshed'

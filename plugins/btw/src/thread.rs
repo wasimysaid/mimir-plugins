@@ -121,7 +121,7 @@ impl Thread {
             >= self.early_bytes()
         {
             return Err(
-                "The question and last two side exchanges are too large; start a new /btw thread"
+                "The question and recent side exchanges exceed the context budget; try a shorter question"
                     .into(),
             );
         }

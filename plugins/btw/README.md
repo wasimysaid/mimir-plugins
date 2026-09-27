@@ -1,10 +1,12 @@
 # /btw — independent side conversations
 
-`/btw question` opens a fresh side thread in the composer area, leaving the main
-transcript visible. The answer has a small follow-up field; Enter continues that
-same thread. Escape closes the view (and cancels/awaits any in-flight request).
-Bare `/btw` reopens the latest thread, or opens a question field if none exists.
-Use `/btw another question` to start fresh with a new main-context snapshot.
+`/btw question` answers in the composer area, leaving the main transcript visible.
+The inset panel has a top separator, host-rendered Markdown, a thinking indicator,
+and breathing room around the content and bottom controls. There is no follow-up
+field below the answer. Escape closes the view and cancels/awaits in-flight work.
+
+Later `/btw question` commands reuse the same side memory and cache identity.
+Bare `/btw` reopens the latest answer, or opens a question field if none exists.
 
 Threads are ephemeral: the latest one survives closing its view, not plugin
 reload or process restart. Side questions, answers and summaries never enter
@@ -28,7 +30,7 @@ Following [narumiruna/pi-btw](https://github.com/narumiruna/pi-extensions/tree/m
   Supported endpoint prefix/local-cache hints are enabled through the host's
   provider policy; disabled or unsupported hints remain disabled.
 - Failed, cancelled or token-truncated exchanges are not retained as complete
-  answers. A cancelled question remains in the field for retry.
+  answers. To retry, close the view and submit the question with `/btw` again.
 
 This does **not** reuse the main request's cached prefix. The first side call may
 need a fresh prefill. Later side turns preserve their own request prefix, making
@@ -48,7 +50,7 @@ summary routing ID, and no tools. It preserves the last **two complete side
 exchanges** verbatim. A summary replaces older context only after successful,
 nonempty, sufficiently reducing completion. Failure or cancellation retains the
 previous thread; it never silently drops older exchanges. If the question and
-protected recent turns cannot fit, start a fresh `/btw question`.
+protected recent turns cannot fit, the plugin reports that without dropping them.
 
 Answers and summaries request up to 2,048 output tokens, reduced for small model
 windows, with a 128-KiB collection safety ceiling. Summaries cost an extra model
@@ -58,7 +60,7 @@ older context was summarized.
 ## Build and install
 
 Requires a Mimir host and packaged SDK supporting `ViewExtent::Composer`
-(`mimir:tui@5.0.0`). No new side-inference SDK interface is required.
+and Markdown scene blocks (`mimir:tui@6.0.0`). No new side-inference SDK interface is required.
 
 ```sh
 MIMIR=/absolute/path/to/mimir

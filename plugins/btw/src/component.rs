@@ -96,32 +96,20 @@ impl Btw {
                     total: None,
                 }),
                 Phase::Failed => ui::Block::Paragraph(text(&state.answer, ui::Tone::Error)),
-                _ => ui::Block::Paragraph(text(&state.answer, ui::Tone::Normal)),
+                _ => ui::Block::Markdown(state.answer.clone()),
             };
             vec![ui::Block::Paragraph(question), ui::Block::Spacer(1), answer]
         };
         if let Some(notice) = &state.notice {
             blocks.push(ui::Block::Paragraph(text(notice, ui::Tone::Muted)));
         }
-        // Pin only the compact follow-up field and help, never the question.
-        let mut footer = Vec::new();
-        if matches!(state.phase, Phase::Answered | Phase::Failed) {
-            footer.push(ui::Block::TextField(ui::TextField {
-                control: ui::Control {
-                    id: "question".into(),
-                    handler: &self.handler,
-                },
-                label: text("›", ui::Tone::Accent),
-                value: state.draft.clone(),
-                placeholder: "[follow-up]".into(),
-            }));
-        }
+        let mut footer = vec![ui::Block::Spacer(1)];
         footer.push(ui::Block::Line(ui::Line {
             spans: text(
                 match state.phase {
                     Phase::Editing => "Enter to ask · Esc to close",
                     Phase::Answering | Phase::Compacting => "Esc to cancel and close",
-                    _ => "Enter to follow up · PgUp/PgDn scroll · Esc to close",
+                    _ => "↑/↓ to scroll · Esc to close",
                 },
                 ui::Tone::Muted,
             ),
@@ -176,7 +164,6 @@ impl Btw {
             if matches!(state.phase, Phase::Answering | Phase::Compacting) {
                 state.phase = Phase::Failed;
                 state.answer = "Cancelled. Previous successful exchanges are retained.".into();
-                state.draft = state.question.clone();
             }
         }
         let service = self.service.borrow_mut().take();
@@ -350,20 +337,15 @@ impl Commands for Btw {
         let session = sessions::current(context)?.ok_or("No main session is attached.")?;
         {
             let mut state = self.state.borrow_mut();
-            if !request.tail.trim().is_empty() {
-                let generation = state.generation;
-                *state = State {
-                    generation,
-                    ..State::default()
-                };
-            }
             state.session = Some(session);
         }
         let surface = ui::commit(&[self.scene()])?
             .pop()
             .ok_or("Composer view was not created.")?;
         ui::present(&surface)?;
-        ui::focus(&surface, &ui::FocusTarget::Control("question".into()))?;
+        if self.state.borrow().phase == Phase::Editing {
+            ui::focus(&surface, &ui::FocusTarget::Control("question".into()))?;
+        }
         *self.view.borrow_mut() = Some(surface);
         self.start(request.tail)?;
         Ok(CommandOutcome::Handled)
@@ -418,7 +400,6 @@ impl Services for Btw {
                 Err(error) => {
                     state.answer = error;
                     state.phase = Phase::Failed;
-                    state.draft = state.question.clone();
                 }
             }
         }
