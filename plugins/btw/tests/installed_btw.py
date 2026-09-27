@@ -102,8 +102,9 @@ def main():
     }))
     (agent / 'models.json').write_text(json.dumps({'providers': {'fixture': {
         'name': 'Offline fixture', 'baseUrl': f'http://127.0.0.1:{server.server_port}/v1',
+        'cacheHints': {'enabled': True, 'promptCacheKey': True, 'sessionId': True},
         'api': 'openai-chat-completions', 'auth': 'none', 'models': {'offline': {
-            'name': 'offline', 'reasoning': True, 'limit': {'context': 128000}, 'input': ['text'],
+            'name': 'offline', 'reasoning': True, 'limit': {'context': 32000}, 'input': ['text'],
         }},
     }}}))
     # Construct an allowlisted environment instead of inheriting provider credentials.
@@ -223,14 +224,21 @@ def main():
         hint('/btw', '[question]', '02-btw-hint')
         hint('/effort', '[off|minimal|low|medium|high|xhigh|max]', '03-effort-hint')
         send('Remember the unique project marker ' + MARKER + '.\r')
-        respond(take(MARKER), MAIN_ANSWER)
+        main_request = take(MARKER)
+        respond(main_request, MAIN_ANSWER)
         wait_for(MAIN_ANSWER)
         capture('04-main-seeded')
         send('/btw ' + QUESTION + '\r')
         side = take(QUESTION)
         messages = side[0]['body']['messages']
-        assert MARKER in json.dumps(messages[:-1]) and MAIN_ANSWER in json.dumps(messages[:-1]), messages
-        assert not side[0]['body'].get('tools'), 'Side inference must not expose tools'
+        assert MARKER in json.dumps(messages) and MAIN_ANSWER in json.dumps(messages), messages
+        main_body, side_body = main_request[0]['body'], side[0]['body']
+        assert not side_body.get('tools'), 'Side inference must not advertise tools'
+        assert side_body.get('tool_choice') in (None, 'none'), 'Side inference must disable tool use'
+        side_id = side_body.get('session_id')
+        assert side_id and side_id != main_body.get('session_id'), 'Side thread needs independent routing'
+        assert side_body.get('prompt_cache_key') and side_body['prompt_cache_key'] != main_body.get('prompt_cache_key')
+        checks.append({'name': 'independent_tool_free_side_thread'})
         wait_for('Answering')
         assert MAIN_ANSWER in text(), 'Composer view obscured main transcript'
         capture('05-loading')
@@ -248,6 +256,20 @@ def main():
         send('\x1b')
         assert 'SIDE_ANSWER_82d1' not in text(), text()
         capture('08-restored')
+        send('/btw\r')
+        wait_for('[follow-up]')
+        send('SIDE_FOLLOWUP_RETAINED: What did you just answer?\r')
+        follow_side = take('SIDE_FOLLOWUP_RETAINED')
+        follow_body = follow_side[0]['body']
+        assert follow_body['session_id'] == side_id
+        assert follow_body['prompt_cache_key'] == side_body['prompt_cache_key']
+        assert follow_body['messages'][:len(messages)] == messages
+        assert ANSWER in json.dumps(follow_body['messages'])
+        respond(follow_side, 'SIDE_RETAINED_OK')
+        wait_for('SIDE_RETAINED_OK')
+        capture('08b-resumed-followup')
+        checks.append({'name': 'resume_retains_successful_thread_prefix_and_routing'})
+        send('\x1b')
         send('/btw ' + CANCEL + '\r')
         cancelled = take(CANCEL)
         wait_for('Answering')
@@ -261,13 +283,41 @@ def main():
         capture('10-cancel-restored')
         checks.append({'name': 'escape_cancels_inference_and_restores', 'http_closed': True})
         send('/btw\r')
-        wait_for('Enter to ask')
+        wait_for('Cancelled.')
         capture('11-bare-editor')
+        send('\x7f' * len(CANCEL))
         send(EDITOR + '\r')
         edited = take(EDITOR)
+        assert CANCEL not in json.dumps(edited[0]['body']), 'Cancelled question entered side history'
+        assert edited[0]['body']['session_id'] == cancelled[0]['body']['session_id']
         respond(edited, EDITOR_ANSWER)
         wait_for('EDITOR_ANSWER_47af')
         capture('12-editor-answer')
+        # Cross the early side-thread budget without approaching the model window.
+        bulk_answers = []
+        for index in range(4):
+            send(f'SIDE_BULK_{index}: Retain these details.\r')
+            bulk = take(f'SIDE_BULK_{index}')
+            answer = f'SIDE_BULK_ANSWER_{index}: ' + ('reference detail ' * 750)
+            bulk_answers.append(answer)
+            respond(bulk, answer)
+            wait_for('[follow-up]')
+        send('SIDE_COMPACT: What should we remember?\r')
+        summary = take('Summarize this conversation')
+        assert summary[0]['body']['session_id'] != edited[0]['body']['session_id']
+        assert not summary[0]['body'].get('tools')
+        assert 'SIDE_BULK_ANSWER_0' in json.dumps(summary[0]['body'])
+        respond(summary, 'SIDE_COMPACT_SUMMARY: Main marker ' + MARKER + '; earlier side details retained.')
+        compacted = take('SIDE_COMPACT:')
+        compacted_text = json.dumps(compacted[0]['body'])
+        assert compacted[0]['body']['session_id'] == edited[0]['body']['session_id']
+        assert 'SIDE_COMPACT_SUMMARY' in compacted_text
+        assert bulk_answers[-1] in compacted_text and bulk_answers[-2] in compacted_text
+        assert bulk_answers[0] not in compacted_text
+        respond(compacted, 'SIDE_COMPACT_OK')
+        wait_for('SIDE_COMPACT_OK')
+        capture('12b-compacted-followup')
+        checks.append({'name': 'early_summary_compaction_retains_recent_exchanges'})
         send('\x1b')
         send('/btw ' + LONG_QUESTION + '\r')
         long_request = take('SIDE_LONG_729c')
@@ -295,6 +345,8 @@ def main():
         busy_main = take('MAIN_BUSY_917a')
         send('/btw SIDE_BUSY_548a: What is our project marker?\r')
         busy_side = take('SIDE_BUSY_548a')
+        assert not busy_side[0]['body'].get('tools')
+        assert busy_side[0]['body']['session_id'] != busy_main[0]['body']['session_id']
         assert not busy_main[0]['cancelled'], 'Opening /btw cancelled main inference'
         respond(busy_side, 'BUSY_SIDE_ANSWER_548a: ' + MARKER)
         wait_for('BUSY_SIDE_ANSWER_548a')
@@ -304,11 +356,21 @@ def main():
         respond(busy_main, 'MAIN_BUSY_DONE_917a')
         wait_for('MAIN_BUSY_DONE_917a')
         checks.append({'name': 'side_question_during_main_inference', 'main_cancelled': False})
+        send('/btw\r')
+        wait_for('[follow-up]')
+        send('SIDE_FROZEN_548a: Continue our side thread.\r')
+        frozen = take('SIDE_FROZEN_548a')
+        assert frozen[0]['body']['session_id'] == busy_side[0]['body']['session_id']
+        assert 'MAIN_BUSY_DONE_917a' not in json.dumps(frozen[0]['body']), 'Side seed unexpectedly refreshed'
+        respond(frozen, 'SIDE_FROZEN_OK')
+        wait_for('SIDE_FROZEN_OK')
+        send('\x1b')
+        checks.append({'name': 'main_snapshot_frozen_across_followups'})
 
         send(FOLLOWUP + '\r')
         followup = take(FOLLOWUP)
         serialized = json.dumps(followup[0]['body']['messages'])
-        for forbidden in (QUESTION, ANSWER, CANCEL, EDITOR, EDITOR_ANSWER, LONG_QUESTION, LONG_ANSWER, 'SIDE_BUSY_548a', 'BUSY_SIDE_ANSWER_548a'):
+        for forbidden in (QUESTION, ANSWER, CANCEL, EDITOR, EDITOR_ANSWER, LONG_QUESTION, LONG_ANSWER, 'SIDE_BUSY_548a', 'BUSY_SIDE_ANSWER_548a', 'SIDE_FOLLOWUP_RETAINED', 'SIDE_RETAINED_OK', 'SIDE_COMPACT', 'SIDE_BULK', 'SIDE_FROZEN'):
             assert forbidden not in serialized, 'Side exchange leaked into next main request: ' + forbidden
         respond(followup, 'MAIN_CONTINUED_136b')
         wait_for('MAIN_CONTINUED_136b')

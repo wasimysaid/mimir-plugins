@@ -1,4 +1,4 @@
-use crate::request;
+use crate::thread::Thread;
 use mimir_plugin_sdk::{
     CallContext, Commands, Plugin, Services, Tui,
     exports::human_command_handler::{CommandOutcome, CommandRequest},
@@ -13,8 +13,8 @@ use std::cell::RefCell;
 
 const MAX_ANSWER_BYTES: usize = 128 * 1024;
 const CONTEXT_SELECTION: sessions::ContextSelection = sessions::ContextSelection {
-    max_messages: 512,
-    max_bytes: 512 * 1024,
+    max_messages: 4096,
+    max_bytes: 4 * 1024 * 1024,
 };
 
 struct Btw {
@@ -29,8 +29,10 @@ struct Btw {
 struct State {
     generation: u64,
     question: String,
+    draft: String,
+    notice: Option<String>,
+    thread: Option<Thread>,
     answer: String,
-    note: Option<String>,
     phase: Phase,
     session: Option<sessions::Session>,
 }
@@ -40,6 +42,7 @@ enum Phase {
     #[default]
     Editing,
     Answering,
+    Compacting,
     Answered,
     Failed,
 }
@@ -73,15 +76,22 @@ impl Btw {
                     handler: &self.handler,
                 },
                 label: text("/btw", ui::Tone::Accent),
-                value: state.question.clone(),
+                value: state.draft.clone(),
                 placeholder: "[question]".into(),
             })]
         } else {
             let mut question = text("/btw ", ui::Tone::Accent);
             question.extend(text(&state.question, ui::Tone::Muted));
             let answer = match state.phase {
-                Phase::Answering => ui::Block::Progress(ui::Progress {
-                    label: text("Answering…", ui::Tone::Accent),
+                Phase::Answering | Phase::Compacting => ui::Block::Progress(ui::Progress {
+                    label: text(
+                        if state.phase == Phase::Compacting {
+                            "Summarizing earlier context…"
+                        } else {
+                            "Answering…"
+                        },
+                        ui::Tone::Accent,
+                    ),
                     current: 0,
                     total: None,
                 }),
@@ -90,22 +100,33 @@ impl Btw {
             };
             vec![ui::Block::Paragraph(question), ui::Block::Spacer(1), answer]
         };
-        if let Some(note) = &state.note {
-            blocks.push(ui::Block::Paragraph(text(note, ui::Tone::Muted)));
+        if let Some(notice) = &state.notice {
+            blocks.push(ui::Block::Paragraph(text(notice, ui::Tone::Muted)));
         }
-        // Only a single clipped help row is pinned: long questions and notices
-        // must scroll rather than consume the answer's entire short viewport.
-        let footer = vec![ui::Block::Line(ui::Line {
+        // Pin only the compact follow-up field and help, never the question.
+        let mut footer = Vec::new();
+        if matches!(state.phase, Phase::Answered | Phase::Failed) {
+            footer.push(ui::Block::TextField(ui::TextField {
+                control: ui::Control {
+                    id: "question".into(),
+                    handler: &self.handler,
+                },
+                label: text("›", ui::Tone::Accent),
+                value: state.draft.clone(),
+                placeholder: "[follow-up]".into(),
+            }));
+        }
+        footer.push(ui::Block::Line(ui::Line {
             spans: text(
                 match state.phase {
                     Phase::Editing => "Enter to ask · Esc to close",
-                    Phase::Answering => "Esc to cancel and close",
-                    _ => "PgUp/PgDn to scroll · Esc to close",
+                    Phase::Answering | Phase::Compacting => "Esc to cancel and close",
+                    _ => "Enter to follow up · PgUp/PgDn scroll · Esc to close",
                 },
                 ui::Tone::Muted,
             ),
             callback: None,
-        })];
+        }));
         ui::Contribution {
             stable_id: "side-question".into(),
             author_order: 0,
@@ -152,6 +173,11 @@ impl Btw {
             let mut state = self.state.borrow_mut();
             state.generation += 1;
             state.session.take();
+            if matches!(state.phase, Phase::Answering | Phase::Compacting) {
+                state.phase = Phase::Failed;
+                state.answer = "Cancelled. Previous successful exchanges are retained.".into();
+                state.draft = state.question.clone();
+            }
         }
         let service = self.service.borrow_mut().take();
         if let Some(service) = service {
@@ -163,12 +189,20 @@ impl Btw {
 
     fn start(&self, question: String) -> Result<(), String> {
         let question = question.trim();
-        if question.is_empty() || self.state.borrow().phase == Phase::Answering {
+        if question.is_empty()
+            || matches!(
+                self.state.borrow().phase,
+                Phase::Answering | Phase::Compacting
+            )
+        {
             return Ok(());
         }
         let generation = {
             let mut state = self.state.borrow_mut();
             state.question = question.into();
+            state.draft.clear();
+            state.answer.clear();
+            state.generation += 1;
             state.phase = Phase::Answering;
             state.generation
         };
@@ -191,40 +225,118 @@ impl Btw {
     }
 
     async fn answer(&self, context: &CallContext, generation: u64) -> Result<String, String> {
-        let (session, question) = {
+        let (session, question, initialize) = {
             let mut state = self.state.borrow_mut();
             if state.generation != generation {
                 return Err("Side question closed.".into());
             }
             (
-                state.session.take().ok_or("Main session is unavailable.")?,
+                state.session.take(),
                 state.question.clone(),
+                state.thread.is_none(),
             )
         };
-        let configuration = session.status(context).await?.configuration;
-        let snapshot = session.context_snapshot(context, CONTEXT_SELECTION).await?;
-        let (request, note) = request::build(&configuration, snapshot, &question)?;
-        if self.state.borrow().generation != generation {
-            return Err("Side question closed.".into());
+        if initialize {
+            let session = session.ok_or("Main session is unavailable.")?;
+            let configuration = session.status(context).await?.configuration;
+            let (Some(provider), Some(model)) = (configuration.provider, configuration.model)
+            else {
+                return Err("Select a model in the main session first.".into());
+            };
+            let model = format!("{provider}/{model}");
+            let window = model_runtime::catalog()
+                .into_iter()
+                .find(|entry| entry.id == model)
+                .and_then(|entry| entry.context_window);
+            let snapshot = session.context_snapshot(context, CONTEXT_SELECTION).await?;
+            let id = format!("btw:{}", context.snapshot()?.operation_id);
+            let thread = Thread::new(
+                id,
+                model,
+                &configuration.reasoning,
+                window,
+                &snapshot.messages,
+            )?;
+            let mut state = self.state.borrow_mut();
+            if state.generation != generation {
+                return Err("Side question closed.".into());
+            }
+            if snapshot.omitted_messages > 0 || snapshot.incomplete_messages > 0 {
+                state.notice = Some(
+                    "Main context is a bounded snapshot; some messages were unavailable.".into(),
+                );
+            }
+            state.thread = Some(thread);
         }
-        self.state.borrow_mut().note = note;
-        self.refresh()?;
-        let response = model_runtime::infer(context, &request)?;
-        let result = model::collect_text(response, MAX_ANSWER_BYTES).await?;
+        let summary = self
+            .state
+            .borrow()
+            .thread
+            .as_ref()
+            .ok_or("Side thread is unavailable.")?
+            .summary_request(&question)?;
+        if let Some(draft) = summary {
+            self.state.borrow_mut().phase = Phase::Compacting;
+            self.refresh()?;
+            let summary = model::collect_text(
+                model_runtime::infer(context, &draft.request)?,
+                MAX_ANSWER_BYTES,
+            )
+            .await?;
+            if matches!(
+                summary.outcome.terminal,
+                model_runtime::Terminal::End(StopReason::MaxTokens)
+            ) {
+                return Err(
+                    "Summary reached its output limit; previous context was retained.".into(),
+                );
+            }
+            let mut state = self.state.borrow_mut();
+            if state.generation != generation {
+                return Err("Side question closed.".into());
+            }
+            state
+                .thread
+                .as_mut()
+                .ok_or("Side thread is unavailable.")?
+                .apply_summary(draft, &summary.text)?;
+            state.notice =
+                Some("Earlier side context summarized; recent exchanges retained.".into());
+            state.phase = Phase::Answering;
+            drop(state);
+            self.refresh()?;
+        }
+        let request = self
+            .state
+            .borrow()
+            .thread
+            .as_ref()
+            .ok_or("Side thread is unavailable.")?
+            .request(&question)?;
+        let result =
+            model::collect_text(model_runtime::infer(context, &request)?, MAX_ANSWER_BYTES).await?;
         if result.text.trim().is_empty() {
             return Err("The model returned no text answer.".into());
+        }
+        let mut state = self.state.borrow_mut();
+        if state.generation != generation {
+            return Err("Side question closed.".into());
         }
         if matches!(
             result.outcome.terminal,
             model_runtime::Terminal::End(StopReason::MaxTokens)
         ) {
-            Ok(format!(
-                "{}\n\n[Answer reached the output limit.]",
+            return Ok(format!(
+                "{}\n\n[Output limit reached; this incomplete exchange was not retained.]",
                 result.text
-            ))
-        } else {
-            Ok(result.text)
+            ));
         }
+        state
+            .thread
+            .as_mut()
+            .ok_or("Side thread is unavailable.")?
+            .commit(&question, &result.text)?;
+        Ok(result.text)
     }
 }
 
@@ -238,12 +350,14 @@ impl Commands for Btw {
         let session = sessions::current(context)?.ok_or("No main session is attached.")?;
         {
             let mut state = self.state.borrow_mut();
-            let generation = state.generation;
-            *state = State {
-                generation,
-                session: Some(session),
-                ..State::default()
-            };
+            if !request.tail.trim().is_empty() {
+                let generation = state.generation;
+                *state = State {
+                    generation,
+                    ..State::default()
+                };
+            }
+            state.session = Some(session);
         }
         let surface = ui::commit(&[self.scene()])?
             .pop()
@@ -269,7 +383,7 @@ impl Tui for Btw {
             ui::InputEvent::Control(ui::ControlEvent::Change(value))
                 if value.control == "question" =>
             {
-                self.state.borrow_mut().question = value.value;
+                self.state.borrow_mut().draft = value.value;
             }
             ui::InputEvent::Control(ui::ControlEvent::Submit(value))
                 if value.control == "question" =>
@@ -304,6 +418,7 @@ impl Services for Btw {
                 Err(error) => {
                     state.answer = error;
                     state.phase = Phase::Failed;
+                    state.draft = state.question.clone();
                 }
             }
         }
