@@ -9,7 +9,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-mimir-plugin-sdk = "=0.6.2"
+mimir-plugin-sdk = "=0.8.0"
 
 [workspace]
 
@@ -17,3 +17,9 @@ mimir-plugin-sdk = "=0.6.2"
 opt-level = "s"
 lto = true
 strip = true
+
+# Unoptimized wasm codegen of the SDK's generated bindings with overflow
+# checks and debug assertions takes several times the memory and time.
+[profile.dev.package.mimir-plugin-sdk]
+debug-assertions = false
+overflow-checks = false

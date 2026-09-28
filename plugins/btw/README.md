@@ -60,15 +60,15 @@ older context was summarized.
 ## Build and install
 
 Requires a Mimir host and packaged SDK supporting `ViewExtent::Composer`
-and Markdown scene blocks (`mimir:tui@6.0.0`). No new side-inference SDK interface is required.
+and Markdown scene blocks (`mimir:tui@7.0.0`). No new side-inference SDK interface is required.
 
 ```sh
 MIMIR=/absolute/path/to/mimir
 cargo package --locked --allow-dirty --manifest-path "$MIMIR/Cargo.toml" \
   -p mimir-plugin-sdk --target-dir "$PWD/target/btw-sdk-package"
 mkdir -p target/btw-sdk
-tar -xzf target/btw-sdk-package/package/mimir-plugin-sdk-0.6.2.crate -C target/btw-sdk
-SDK_PACKAGE="$PWD/target/btw-sdk/mimir-plugin-sdk-0.6.2"
+tar -xzf target/btw-sdk-package/package/mimir-plugin-sdk-0.8.0.crate -C target/btw-sdk
+SDK_PACKAGE="$PWD/target/btw-sdk/mimir-plugin-sdk-0.8.0"
 cargo test --locked --manifest-path plugins/btw/Cargo.toml \
   --config "patch.crates-io.mimir-plugin-sdk.path=\"$SDK_PACKAGE\""
 cargo build --locked --manifest-path plugins/btw/Cargo.toml --target wasm32-wasip2 --release \

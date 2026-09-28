@@ -170,7 +170,7 @@ dependencies = [
 
 [[package]]
 name = "mimir-plugin-sdk"
-version = "0.6.2"
+version = "0.8.0"
 dependencies = [
  "schemars",
  "serde",

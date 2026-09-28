@@ -121,27 +121,26 @@ impl Btw {
             surface: ui::Surface::View(ui::View {
                 title: "Side question".into(),
                 extent: ui::ViewExtent::Composer,
-                scenes: ui::ResponsiveScenes {
-                    wide: ui::Scene {
-                        bounds: ui::Bounds {
-                            min_width: 1,
-                            preferred_width: 80,
-                            min_height: 3,
-                            max_height: 256,
-                        },
-                        callbacks: vec![ui::Callback {
-                            handler: &self.handler,
-                            enabled: true,
-                            focusable: true,
-                        }],
-                        header: Vec::new(),
-                        blocks,
-                        footer,
-                    },
-                    narrow: None,
-                    tiny: None,
-                },
             }),
+            scenes: vec![ui::SizedScene {
+                layout: ui::LayoutClass::Wide,
+                scene: ui::Scene {
+                    bounds: ui::Bounds {
+                        min_width: 1,
+                        preferred_width: 80,
+                        min_height: 3,
+                        max_height: 256,
+                    },
+                    callbacks: vec![ui::Callback {
+                        handler: &self.handler,
+                        enabled: true,
+                        focusable: true,
+                    }],
+                    header: Vec::new(),
+                    blocks,
+                    footer,
+                },
+            }],
         }
     }
 
