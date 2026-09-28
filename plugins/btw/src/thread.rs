@@ -58,13 +58,13 @@ impl Thread {
             return Err("The selected model context is too small for a side conversation".into());
         }
         let reasoning = match reasoning {
-            None | Some("auto" | "default") => None,
-            Some("off" | "none") => Some(ReasoningEffort::Off),
+            None => None,
+            Some("off") => Some(ReasoningEffort::Off),
             Some("minimal") => Some(ReasoningEffort::Minimal),
             Some("low") => Some(ReasoningEffort::Low),
             Some("medium") => Some(ReasoningEffort::Medium),
             Some("high") => Some(ReasoningEffort::High),
-            Some("xhigh" | "x-high") => Some(ReasoningEffort::XHigh),
+            Some("xhigh") => Some(ReasoningEffort::XHigh),
             Some("max") => Some(ReasoningEffort::Max),
             Some(other) => {
                 return Err(format!(
