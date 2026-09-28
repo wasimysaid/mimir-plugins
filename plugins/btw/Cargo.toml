@@ -9,7 +9,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-mimir-plugin-sdk = "=0.9.0"
+mimir-plugin-sdk = "=0.10.0"
 
 [workspace]
 
