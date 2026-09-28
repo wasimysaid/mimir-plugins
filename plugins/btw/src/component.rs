@@ -8,6 +8,7 @@ use mimir_plugin_sdk::{
         human_commands, model_runtime, plugin_services, session_control as sessions,
         tui_broker as ui,
     },
+    ui::{focusable, line, paragraph, text, wide},
 };
 use std::cell::RefCell;
 
@@ -95,26 +96,23 @@ impl Btw {
                     current: 0,
                     total: None,
                 }),
-                Phase::Failed => ui::Block::Paragraph(text(&state.answer, ui::Tone::Error)),
+                Phase::Failed => paragraph(&state.answer, ui::Tone::Error),
                 _ => ui::Block::Markdown(state.answer.clone()),
             };
             vec![ui::Block::Paragraph(question), ui::Block::Spacer(1), answer]
         };
         if let Some(notice) = &state.notice {
-            blocks.push(ui::Block::Paragraph(text(notice, ui::Tone::Muted)));
+            blocks.push(paragraph(notice, ui::Tone::Muted));
         }
         let mut footer = vec![ui::Block::Spacer(1)];
-        footer.push(ui::Block::Line(ui::Line {
-            spans: text(
-                match state.phase {
-                    Phase::Editing => "Enter to ask · Esc to close",
-                    Phase::Answering | Phase::Compacting => "Esc to cancel and close",
-                    _ => "↑/↓ to scroll · Esc to close",
-                },
-                ui::Tone::Muted,
-            ),
-            callback: None,
-        }));
+        footer.push(line(text(
+            match state.phase {
+                Phase::Editing => "Enter to ask · Esc to close",
+                Phase::Answering | Phase::Compacting => "Esc to cancel and close",
+                _ => "↑/↓ to scroll · Esc to close",
+            },
+            ui::Tone::Muted,
+        )));
         ui::Contribution {
             stable_id: "side-question".into(),
             author_order: 0,
@@ -122,25 +120,18 @@ impl Btw {
                 title: "Side question".into(),
                 extent: ui::ViewExtent::Composer,
             }),
-            scenes: vec![ui::SizedScene {
-                layout: ui::LayoutClass::Wide,
-                scene: ui::Scene {
-                    bounds: ui::Bounds {
-                        min_width: 1,
-                        preferred_width: 80,
-                        min_height: 3,
-                        max_height: 256,
-                    },
-                    callbacks: vec![ui::Callback {
-                        handler: &self.handler,
-                        enabled: true,
-                        focusable: true,
-                    }],
-                    header: Vec::new(),
-                    blocks,
-                    footer,
+            scenes: wide(ui::Scene {
+                bounds: ui::Bounds {
+                    min_width: 1,
+                    preferred_width: 80,
+                    min_height: 3,
+                    max_height: 256,
                 },
-            }],
+                callbacks: vec![focusable(&self.handler)],
+                header: Vec::new(),
+                blocks,
+                footer,
+            }),
         }
     }
 
@@ -239,7 +230,7 @@ impl Btw {
             let thread = Thread::new(
                 id,
                 model,
-                &configuration.reasoning,
+                configuration.reasoning.as_deref(),
                 window,
                 &snapshot.messages,
             )?;
@@ -404,14 +395,6 @@ impl Services for Btw {
         }
         self.refresh()
     }
-}
-
-fn text(value: impl Into<String>, tone: ui::Tone) -> Vec<ui::Span> {
-    vec![ui::Span {
-        text: value.into(),
-        tone,
-        emphasis: ui::Emphasis::Plain,
-    }]
 }
 
 mimir_plugin_sdk::export!(Btw, commands, tui, services);

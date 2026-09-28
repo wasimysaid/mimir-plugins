@@ -47,7 +47,7 @@ impl Thread {
     pub fn new(
         id: String,
         model: String,
-        reasoning: &str,
+        reasoning: Option<&str>,
         context_window: Option<u64>,
         main: &[Message],
     ) -> Result<Self, String> {
@@ -58,15 +58,15 @@ impl Thread {
             return Err("The selected model context is too small for a side conversation".into());
         }
         let reasoning = match reasoning {
-            "" | "auto" | "default" => None,
-            "off" | "none" => Some(ReasoningEffort::Off),
-            "minimal" => Some(ReasoningEffort::Minimal),
-            "low" => Some(ReasoningEffort::Low),
-            "medium" => Some(ReasoningEffort::Medium),
-            "high" => Some(ReasoningEffort::High),
-            "xhigh" | "x-high" => Some(ReasoningEffort::XHigh),
-            "max" => Some(ReasoningEffort::Max),
-            other => {
+            None | Some("auto" | "default") => None,
+            Some("off" | "none") => Some(ReasoningEffort::Off),
+            Some("minimal") => Some(ReasoningEffort::Minimal),
+            Some("low") => Some(ReasoningEffort::Low),
+            Some("medium") => Some(ReasoningEffort::Medium),
+            Some("high") => Some(ReasoningEffort::High),
+            Some("xhigh" | "x-high") => Some(ReasoningEffort::XHigh),
+            Some("max") => Some(ReasoningEffort::Max),
+            Some(other) => {
                 return Err(format!(
                     "Unsupported side-thread reasoning setting: {other}"
                 ));
@@ -354,7 +354,7 @@ mod tests {
         Thread::new(
             "btw:one".into(),
             "provider/model".into(),
-            "high",
+            Some("high"),
             Some(128_000),
             &[model::user_message(seed)],
         )
@@ -405,7 +405,7 @@ mod tests {
         let other = Thread::new(
             "btw:other".into(),
             "provider/model".into(),
-            "off",
+            Some("off"),
             None,
             &[],
         )
@@ -441,7 +441,7 @@ mod tests {
         let thread = Thread::new(
             "btw:unicode".into(),
             "model".into(),
-            "off",
+            Some("off"),
             Some(256_000),
             &main,
         )
@@ -611,11 +611,20 @@ mod tests {
 
     #[test]
     fn half_context_budget_and_too_small_context_fail_explicitly() {
-        assert!(Thread::new("btw:tiny".into(), "model".into(), "off", Some(1024), &[]).is_err());
+        assert!(
+            Thread::new(
+                "btw:tiny".into(),
+                "model".into(),
+                Some("off"),
+                Some(1024),
+                &[]
+            )
+            .is_err()
+        );
         let thread = Thread::new(
             "btw:small".into(),
             "model".into(),
-            "off",
+            Some("off"),
             Some(4096),
             &[model::user_message("x".repeat(20_000))],
         )
