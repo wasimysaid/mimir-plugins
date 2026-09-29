@@ -67,8 +67,8 @@ MIMIR=/absolute/path/to/mimir
 cargo package --locked --allow-dirty --manifest-path "$MIMIR/Cargo.toml" \
   -p mimir-plugin-sdk --target-dir "$PWD/target/btw-sdk-package"
 mkdir -p target/btw-sdk
-tar -xzf target/btw-sdk-package/package/mimir-plugin-sdk-0.10.0.crate -C target/btw-sdk
-SDK_PACKAGE="$PWD/target/btw-sdk/mimir-plugin-sdk-0.10.0"
+tar -xzf target/btw-sdk-package/package/mimir-plugin-sdk-0.11.0.crate -C target/btw-sdk
+SDK_PACKAGE="$PWD/target/btw-sdk/mimir-plugin-sdk-0.11.0"
 cargo test --locked --manifest-path plugins/btw/Cargo.toml \
   --config "patch.crates-io.mimir-plugin-sdk.path=\"$SDK_PACKAGE\""
 cargo build --locked --manifest-path plugins/btw/Cargo.toml --target wasm32-wasip2 --release \
