@@ -7,29 +7,20 @@ activation state for exactly as long as its effect should remain live.
 ## Current contract and toolchain
 
 Rust is the supported authoring path. Build a Component for `wasm32-wasip2` with
-`mimir-plugin-sdk` 0.5.0 (`wit-bindgen` 0.61.1). The host uses Wasmtime/WASI/HTTP
-48.0.1 and `wasip3` 0.8.0+wasi-0.3.0, while retaining the standard library's WASI
-0.2 imports. The relevant independently versioned WIT contracts are:
-
-- `mimir:plugin-core@2.0.0`, `mimir:tools@2.0.0`, and `mimir:tool-catalog@3.0.0`
-- `mimir:agent@2.0.0`, `mimir:agents@2.0.0`, `mimir:model@2.0.0`, and
-  `mimir:model-provider@2.0.0`
-- `mimir:commands@2.0.0`, `mimir:host@2.0.0`, `mimir:mcp@2.0.0`,
-  `mimir:observations@2.0.0`, `mimir:prompt@2.0.0`, `mimir:services@2.0.0`,
-  `mimir:sessions@2.0.0`, and `mimir:tui@2.0.0`
-- unchanged value/storage packages remain at 1.0: `mimir:input`, `mimir:json`,
-  `mimir:presentation`, `mimir:state`, and `mimir:usage`
+the canonical packaged SDK using the [repository setup](../README.md#packaged-sdk-setup).
+The SDK's [Cargo manifest](https://github.com/wasimysaid/mimir/blob/main/crates/mimir-plugin-sdk/Cargo.toml)
+and [WIT contracts](https://github.com/wasimysaid/mimir/tree/main/crates/mimir-plugin-sdk/wit)
+are the source of truth for toolchain dependencies and independently versioned
+capabilities; inspect those files in your extracted package for its exact contract.
 
 The component's actual imports/exports determine compatibility; the SDK crate
 version is not a runtime gate. Native streams/futures, async callbacks, and owned
 resources are required. This is not Pi/JavaScript compatibility.
 
 
-The 2.0 capability lines use `mimir:plugin-core` 2.0's `CallContext` resource;
-rebuild plugins rather than mixing it with 1.x resource identities. Tool Catalog
-is 3.0 because its registration API borrows that context and carries Agent 2.0
-callback resources. Tool Invocation 2.0 additionally exposes call-bound updates.
-There are no compatibility adapters for these breaking lines.
+Capability calls use the SDK's `CallContext` resource. Rebuild plugins when
+contract generations change rather than mixing incompatible resource identities.
+There are no compatibility adapters for breaking contracts.
 
 
 | Need | Reuse |

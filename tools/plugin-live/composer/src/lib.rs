@@ -24,6 +24,7 @@ impl Plugin for Issues {
             aliases: Vec::new(),
             argument: human_commands::Argument::None,
             order: 0,
+            availability: human_commands::Availability::IdleOnly,
         })?;
         let shortcut = composer::bind_shortcut(
             composer::Shortcut {

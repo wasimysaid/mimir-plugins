@@ -24,6 +24,8 @@ const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
 const log = (message) => send({ type: "log", message });
 
 let tools = [];
+// One shim process serves one turn: retain early and completed results until
+// stdin closes so delayed MCP calls and retries cannot lose their result.
 // toolUseId -> { result: null | {content, isError}, waiters: [{res, id, timer}] }
 const pending = new Map();
 
@@ -140,11 +142,11 @@ function handle(msg, res) {
     const meta = params._meta || {};
     const toolUseId =
       meta["claudecode/toolUseId"] || meta.toolUseId || null;
-    if (!toolUseId) {
+    if (typeof toolUseId !== "string" || toolUseId.length === 0) {
       jsonReply(res, 200, {
         jsonrpc: "2.0",
         id: msg.id,
-        error: { code: -32602, message: "tools/call is missing its tool use id" },
+        error: { code: -32602, message: "tools/call requires a nonempty string tool use id" },
       });
       return;
     }
@@ -190,15 +192,18 @@ process.stdin.on("data", (chunk) => {
     if (msg.type === "tools") {
       tools = msg.tools || [];
     } else if (msg.type === "resolve") {
-      const entry = pending.get(msg.toolUseId);
-      if (entry) {
-        entry.result = { content: msg.content || [], isError: !!msg.isError };
-        flush(entry);
-        // The entry stays so a retried call for the same tool use id
-        // receives the same result instead of parking forever.
-      } else {
-        log("resolve for unknown tool use " + msg.toolUseId);
+      if (typeof msg.toolUseId !== "string" || msg.toolUseId.length === 0) {
+        log("ignoring resolve with invalid tool use id");
+        continue;
       }
+      let entry = pending.get(msg.toolUseId);
+      if (!entry) {
+        // Mimir can finish a streamed tool use before Claude Code calls MCP.
+        entry = { result: null, waiters: [] };
+        pending.set(msg.toolUseId, entry);
+      }
+      entry.result = { content: msg.content || [], isError: !!msg.isError };
+      flush(entry);
     }
   }
 });

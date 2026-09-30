@@ -251,6 +251,20 @@ def main():
         assert any('─' * 20 in line for line in screen.display[:question_row]), 'Missing separator above panel'
         assert not screen.display[-1].strip(), 'Panel controls must not touch the bottom edge'
         capture('05-loading')
+        # No main stream, keyboard input, or side response may drive these frames.
+        glyphs = set()
+        changes = 0
+        previous = None
+        for _ in range(40):
+            drain(.05)
+            line = next(line for line in screen.display if 'Answering' in line)
+            glyph = line.strip().split('Answering')[0].strip()
+            glyphs.add(glyph)
+            changes += previous is not None and glyph != previous
+            previous = glyph
+        assert len(glyphs) >= 5 and changes >= 10, (glyphs, changes)
+        checks.append({'name': 'spinner_animates_with_main_idle',
+                       'unique_frames': len(glyphs), 'frame_changes': changes})
         respond(side, ANSWER)
         wait_for('SIDE_ANSWER_82d1')
         assert '[follow-up]' not in text() and 'Enter to follow up' not in text()

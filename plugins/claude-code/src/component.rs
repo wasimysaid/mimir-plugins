@@ -260,17 +260,17 @@ impl Run {
                 WriteTarget::Shim => state.shim_stdin.take(),
             }
         };
-        if let Some(mut writer) = writer {
-            if write_line(&mut writer, payload).await {
-                let mut state = self.state.borrow_mut();
-                match target {
-                    WriteTarget::Claude => state.claude_stdin = Some(writer),
-                    WriteTarget::Shim => state.shim_stdin = Some(writer),
-                }
+        if let Some(mut writer) = writer
+            && write_line(&mut writer, payload).await
+        {
+            let mut state = self.state.borrow_mut();
+            match target {
+                WriteTarget::Claude => state.claude_stdin = Some(writer),
+                WriteTarget::Shim => state.shim_stdin = Some(writer),
             }
-            // A dropped write means the process is gone; the pump observes
-            // that through the closing stdout stream and ends the run.
         }
+        // A dropped write means the process is gone; the pump observes
+        // that through the closing stdout stream and ends the run.
     }
 
     /// Write one model event into the current sink. Returns false when the
@@ -596,6 +596,14 @@ fn subagent_profile() -> agent_runtime::Profile {
 
 impl Plugin for ClaudeCodePlugin {
     async fn activate(context: &CallContext) -> Result<Self, String> {
+        // One artifact supports both manifests. Runtime mounts own the provider;
+        // session mounts publish the native tool through the SDK's Tool Catalog.
+        if !mimir_plugin_sdk::has(mimir_plugin_sdk::Capability::ProviderCatalog) {
+            return Ok(Self {
+                _registration: None,
+                engine: Rc::default(),
+            });
+        }
         let claude = probe_program(context, "claude", &["--version"]).await;
         let node = probe_program(context, "node", &["--version"]).await;
         if claude.is_some() && node.is_some() {
@@ -680,30 +688,29 @@ when Mimir started"
 
         // Continue the live turn when Mimir is delivering results for calls
         // Claude Code dispatched, or steering text for the active round.
-        if let Some(run) = self.engine.lookup(&key) {
-            if !run.retired() && !run.turn_ended() {
-                let turn_input = convert::trailing_turn_input(&request_dto.messages);
-                if !turn_input.tool_results.is_empty()
-                    && !run.matches_pending(&turn_input.tool_results)
-                {
-                    // The shim's dispatch notices can lag Mimir's next request
-                    // while nothing polls the guest; give the pump a moment
-                    // before restarting the turn.
-                    await_pending(&run, &turn_input.tool_results).await;
-                }
-                if !turn_input.tool_results.is_empty()
-                    && run.matches_pending(&turn_input.tool_results)
-                {
-                    run.deliver_turn(&turn_input.tool_results, &turn_input.steers)
-                        .await;
-                    let handle = run.open_sink().await;
-                    return Ok(handle.response());
-                }
-                if turn_input.tool_results.is_empty() && !turn_input.steers.is_empty() {
-                    run.deliver_turn(&[], &turn_input.steers).await;
-                    let handle = run.open_sink().await;
-                    return Ok(handle.response());
-                }
+        if let Some(run) = self.engine.lookup(&key)
+            && !run.retired()
+            && !run.turn_ended()
+        {
+            let turn_input = convert::trailing_turn_input(&request_dto.messages);
+            if !turn_input.tool_results.is_empty() && !run.matches_pending(&turn_input.tool_results)
+            {
+                // The shim's dispatch notices can lag Mimir's next request
+                // while nothing polls the guest; give the pump a moment
+                // before restarting the turn.
+                await_pending(&run, &turn_input.tool_results).await;
+            }
+            if !turn_input.tool_results.is_empty() && run.matches_pending(&turn_input.tool_results)
+            {
+                run.deliver_turn(&turn_input.tool_results, &turn_input.steers)
+                    .await;
+                let handle = run.open_sink().await;
+                return Ok(handle.response());
+            }
+            if turn_input.tool_results.is_empty() && !turn_input.steers.is_empty() {
+                run.deliver_turn(&[], &turn_input.steers).await;
+                let handle = run.open_sink().await;
+                return Ok(handle.response());
             }
         }
 
@@ -1257,4 +1264,4 @@ async fn handle_shim_line(run: &Rc<Run>, line: &str) {
     }
 }
 
-export!(ClaudeCodePlugin, provider);
+export!(ClaudeCodePlugin, tools: [crate::native::ClaudeCode], provider);

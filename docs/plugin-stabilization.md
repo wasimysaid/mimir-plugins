@@ -48,7 +48,8 @@ Reproduce with the [live tooling](../tools/plugin-live/README.md),
 [Remote example](../tools/plugin-live/remote/README.md). Private transcripts,
 credentials, browser state, and screenshots remain outside committed fixtures.
 Build and installation instructions are in the
-[SDK documentation](../crates/mimir-plugin-sdk/README.md).
+[SDK documentation](https://github.com/wasimysaid/mimir/blob/main/crates/mimir-plugin-sdk/README.md).
+External example builds first require the [packaged SDK setup](../README.md#packaged-sdk-setup).
 
 ## Historical pre-SDK verification
 

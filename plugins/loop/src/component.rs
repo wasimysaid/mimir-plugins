@@ -1,15 +1,18 @@
 use crate::policy::{
-    Completion, CompletionAction, Config, JudgeMode, JudgeReasoning, MAINTENANCE, Policy, Schedule,
+    Completion, CompletionAction, Config, JudgeReasoning, MAINTENANCE, Policy, Schedule,
     iteration_text, parse_verdict, verification_text,
 };
 use futures::lock::Mutex;
 use mimir_plugin_sdk::raw::{
-    agent_types, human_commands, model_runtime, plugin_runtime, plugin_services, plugin_state,
-    session_control as sessions, session_observation as observations,
+    agent_handlers, agent_types, human_commands, model_runtime, plugin_runtime, plugin_services,
+    plugin_state, presentation, session_control as sessions, session_observation as observations,
+    tool_catalog,
 };
 use mimir_plugin_sdk::{
-    CallContext, Commands, Plugin, Services, exports::human_command_handler as commands, model,
+    CallContext, Commands, Plugin, Services, Tools, exports::human_command_handler as commands,
+    json, model, schemars,
 };
+use serde::Deserialize;
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 use wasip3::{
     clocks::monotonic_clock as clock,
@@ -17,6 +20,7 @@ use wasip3::{
 };
 
 const RECEIPT: &[u8] = b"outstanding";
+const STOP_REASON: &[u8] = b"stop-reason";
 fn now() -> u64 {
     // Round up so second-resolution policy deadlines never shorten a delay.
     clock::now().div_ceil(1_000_000_000)
@@ -25,6 +29,17 @@ fn now() -> u64 {
 const JUDGE_INPUT_BYTES: usize = 32 * 1024;
 const JUDGE_OUTPUT_BYTES: usize = 32;
 const JUDGE_MAX_TOKENS: u32 = 2048;
+
+/// Input for the model-invocable `loop_control` tool. Both fields are
+/// optional; effects settle when the current turn completes.
+#[derive(Default, schemars::JsonSchema, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct LoopControlInput {
+    /// Stop the loop after this turn; no further scheduled turns run.
+    stop: bool,
+    /// Minutes until the next turn, for loops without a fixed interval.
+    delay_minutes: Option<u32>,
+}
 
 fn message_text(message: &agent_types::Message) -> Result<String, String> {
     let agent_types::Message::Assistant(message) = message else {
@@ -80,6 +95,40 @@ fn save_receipt(receipt: Option<&str>) -> Result<(), String> {
             if let Some(entry) = entry {
                 plugin_state::delete(plugin_state::StateScope::Memory, RECEIPT, entry.revision)
                     .map_err(|e| format!("Cannot clear loop receipt: {e:?}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+/// Why a naturally finished loop stopped, kept so `/loop status` can still
+/// explain it after the run retired.
+fn saved_stop_reason() -> Result<Option<String>, String> {
+    plugin_state::get(plugin_state::StateScope::Memory, STOP_REASON)
+        .map_err(|e| format!("Cannot read loop stop reason: {e:?}"))?
+        .map(|e| String::from_utf8(e.value).map_err(|e| e.to_string()))
+        .transpose()
+}
+fn save_stop_reason(reason: Option<&str>) -> Result<(), String> {
+    let entry = plugin_state::get(plugin_state::StateScope::Memory, STOP_REASON)
+        .map_err(|e| format!("Cannot read loop stop reason: {e:?}"))?;
+    match reason {
+        Some(reason) => {
+            plugin_state::put(
+                plugin_state::StateScope::Memory,
+                STOP_REASON,
+                entry.map(|e| e.revision),
+                reason.as_bytes(),
+            )
+            .map_err(|e| format!("Cannot save loop stop reason: {e:?}"))?;
+        }
+        None => {
+            if let Some(entry) = entry {
+                plugin_state::delete(
+                    plugin_state::StateScope::Memory,
+                    STOP_REASON,
+                    entry.revision,
+                )
+                .map_err(|e| format!("Cannot clear loop stop reason: {e:?}"))?;
             }
         }
     }
@@ -160,6 +209,7 @@ struct Loop {
     // prompt acceptance is unresolved; the fresh command context cancels its receipt.
     gate: Mutex<()>,
     _command: human_commands::Registration,
+    _tools: tool_catalog::Registration,
 }
 /// Event stream from one Session Control subscription.
 type EventStream = mimir_plugin_sdk::wit_bindgen::rt::async_support::StreamReader<sessions::Event>;
@@ -265,6 +315,7 @@ impl Loop {
         let Some(cancelled) = cancelled else {
             return Ok("Loop stop already completed for that run; current loop unchanged.".into());
         };
+        save_stop_reason(None)?;
         Ok(format!(
             "Loop stopped; {}. Other requests unchanged.",
             if cancelled {
@@ -279,12 +330,19 @@ impl Loop {
             Some(run) => {
                 let p = run.policy.borrow();
                 Ok(format!(
-                    "Loop: {}; completed {}; failures {}; judge failures {}; condition {}; verdict {}; outstanding {}; next due {}; reason {}; {}",
+                    "Loop: {}; completed {}; pace {}; failures {}; judge failures {}; condition {}; verdict {}; outstanding {}; next due {}; reason {}; {}",
                     if p.stopped { "stopped" } else { "running" },
                     p.completed,
+                    if p.is_self_paced() {
+                        "self-paced"
+                    } else {
+                        "fixed interval"
+                    },
                     p.consecutive_failures,
                     p.judge_failures,
-                    run.condition.as_deref().unwrap_or("disabled (--forever)"),
+                    run.condition
+                        .as_deref()
+                        .unwrap_or("none; the loop may stop itself via loop_control"),
                     p.last_verdict.as_deref().unwrap_or("none"),
                     p.receipt.as_deref().unwrap_or("none"),
                     p.due,
@@ -295,8 +353,54 @@ impl Loop {
             None => Ok(if saved_receipt()?.is_some() {
                 "Loop stopped after revision; /loop stop reconciles its previous receipt before restart.".into()
             } else {
-                "Loop is stopped.".into()
+                match saved_stop_reason()? {
+                    Some(reason) => format!("Loop stopped: {reason}."),
+                    None => "Loop is stopped.".into(),
+                }
             }),
+        }
+    }
+
+    /// Apply one `loop_control` call from the model during one of the loop's
+    /// own turns. Effects settle when that turn completes: a stop prevents
+    /// further scheduled turns, and a requested delay replaces the self-paced
+    /// fallback for the next one. Fixed-interval loops ignore delay requests.
+    fn control(&self, input: agent_types::JsonValue) -> String {
+        let input = match json::from_wire::<LoopControlInput>(input) {
+            Ok(input) => input,
+            Err(_) => {
+                return "Loop control ignored: give `stop` (boolean) and/or `delay_minutes` (number) as JSON fields.".into();
+            }
+        };
+        let Some(run) = self.run.borrow().clone() else {
+            return "No loop is active in this session.".into();
+        };
+        let mut policy = run.policy.borrow_mut();
+        if policy.stopped {
+            return "The loop is already stopped.".into();
+        }
+        let mut parts: Vec<String> = Vec::new();
+        if input.stop {
+            policy.request_stop("the loop's own turn reported its purpose complete");
+            parts.push("The loop will stop after this turn completes.".into());
+        }
+        if let Some(minutes) = input.delay_minutes {
+            if !input.stop {
+                if policy.is_self_paced() {
+                    policy.request_delay(u64::from(minutes) * 60);
+                    parts.push(format!("The next turn runs in about {minutes} minute(s)."));
+                } else {
+                    parts.push(
+                        "This loop uses a fixed interval, so the requested delay was ignored."
+                            .into(),
+                    );
+                }
+            }
+        }
+        if parts.is_empty() {
+            "Loop control made no change: provide `stop` or `delay_minutes`.".into()
+        } else {
+            parts.join(" ")
         }
     }
 
@@ -413,9 +517,14 @@ impl Loop {
                 );
                 Ok(None)
             }
-            Completion::Success => Ok(Some(root.unwrap_or_else(|| {
-                Err("verification completed without a correlated root run output".into())
-            }))),
+            Completion::Success => {
+                if action == CompletionAction::Stopped {
+                    return Ok(None);
+                }
+                Ok(Some(root.unwrap_or_else(|| {
+                    Err("verification completed without a correlated root run output".into())
+                })))
+            }
         }
     }
 
@@ -487,6 +596,17 @@ impl Loop {
                 }
                 Completion::Cancelled => return Ok(()),
                 Completion::Success => {
+                    if action == CompletionAction::Stopped {
+                        // The loop's own turn asked to stop; its message stands
+                        // as the final one and the run retires on its own.
+                        *run.status.borrow_mut() = run
+                            .policy
+                            .borrow()
+                            .stop_reason
+                            .clone()
+                            .unwrap_or_else(|| "stopped by its own turn".into());
+                        return Ok(());
+                    }
                     if let Some(condition) = run.condition.as_deref() {
                         let output = if self.config.verify_turn {
                             *run.status.borrow_mut() =
@@ -519,10 +639,42 @@ impl Loop {
                             return Ok(());
                         }
                     }
-                    *run.status.borrow_mut() = "Waiting for next monotonic deadline".into();
+                    *run.status.borrow_mut() = if run.policy.borrow().is_self_paced() {
+                        "Waiting for the next self-paced turn".into()
+                    } else {
+                        "Waiting for next monotonic deadline".into()
+                    };
                 }
             }
         }
+    }
+
+    /// Retire a naturally finished run: remember why it stopped and clear the
+    /// admission slot, so a fresh loop can start without `/loop stop`. Called
+    /// only after the service body returned; the finished service handle stays
+    /// until replaced by the next start or the stop handshake.
+    async fn retire(&self, run: &Rc<Run>) -> Result<(), String> {
+        let _gate = self.gate.lock().await;
+        let reason = {
+            let policy = run.policy.borrow();
+            if !policy.stopped || !policy.idle() {
+                return Ok(());
+            }
+            policy.stop_reason.clone()
+        };
+        if saved_receipt()?.is_some() {
+            return Ok(());
+        }
+        if self
+            .run
+            .borrow()
+            .as_ref()
+            .is_some_and(|current| Rc::ptr_eq(current, run))
+        {
+            *self.run.borrow_mut() = None;
+        }
+        save_stop_reason(reason.as_deref())?;
+        Ok(())
     }
 }
 impl Plugin for Loop {
@@ -530,6 +682,30 @@ impl Plugin for Loop {
         let config: Config =
             serde_json::from_str(&plugin_runtime::configuration()).map_err(|e| e.to_string())?;
         config.validate()?;
+        let tools = tool_catalog::publish(vec![tool_catalog::Contribution {
+            callback: agent_handlers::AgentInterceptor::new("loop-control"),
+            descriptor: tool_catalog::Descriptor {
+                name: "loop_control".into(),
+                summary: "Stop the active loop, or choose when its next turn runs.".into(),
+                usage: "Call with {\"stop\": true} once the loop's purpose is complete, so it stops after this turn instead of running again. For a loop started without a fixed interval, call with {\"delay_minutes\": N} near the end of a turn to run the next one in about N minutes instead of the configured fallback. One call per turn is enough.".into(),
+                input_schema: json::schema::<LoopControlInput>(),
+                examples: vec![],
+                recovery: "Loop control only affects this plugin's own schedule; nothing else is undone. If the loop already stopped, the call reports that and changes nothing.".into(),
+                permission_level: tool_catalog::PermissionLevel::ReadOnly,
+                use_scope: tool_catalog::UseScope::AllModes,
+                presentation: agent_types::ToolPresentation {
+                    title: "Loop control".into(),
+                    display_kind: presentation::ToolDisplayKind::Generic,
+                    summary: None,
+                    locations: vec![],
+                    result_state: presentation::ToolResultState::Normal,
+                    preview: presentation::ToolPreviewPolicy::Full,
+                    subagent: None,
+                },
+            },
+            expected_generation: None,
+            pin_predecessor: false,
+        }])?;
         Ok(Self {
             config,
             run: RefCell::new(None),
@@ -537,16 +713,42 @@ impl Plugin for Loop {
             gate: Mutex::new(()),
             _command: human_commands::add(&human_commands::Descriptor {
                 name: "loop".into(),
-                description: "Repeat a prompt while this session stays live; stop/status controls"
-                    .into(),
+                description:
+                    "Schedule recurring new turns in this live session; stop/status controls".into(),
                 aliases: vec!["proactive".into()],
                 argument: human_commands::Argument::Optional(
-                    "[interval] [--until condition -- | --forever] [prompt] | stop | status".into(),
+                    "[interval] [--until condition --] [prompt] | stop | status".into(),
                 ),
                 availability: human_commands::Availability::Any,
-
                 order: 40,
             })?,
+            _tools: tools,
+        })
+    }
+}
+impl Tools for Loop {
+    /// The model-invocable `loop_control` tool, published in `activate`.
+    async fn intercept_tool_execution(
+        &self,
+        _context: &CallContext,
+        handler: &str,
+        execution: agent_types::ToolExecution,
+    ) -> Result<agent_types::ToolResult, String> {
+        if handler != "loop-control" {
+            return Err(format!("Unknown loop tool handler: {handler}"));
+        }
+        let agent_types::ToolExecution { input, .. } = execution;
+        let content = self.control(input);
+        Ok(agent_types::ToolResult {
+            is_error: false,
+            content,
+            model_content: None,
+            display_content: vec![],
+            metadata: None,
+            output_profile: json::encode(serde_json::json!({"profile": "generic"})),
+            presentation: None,
+            retry_policy: agent_types::ToolRetryPolicy::Retryable,
+            model_guidance: None,
         })
     }
 }
@@ -571,12 +773,12 @@ impl Commands for Loop {
                 } else {
                     schedule.prompt
                 };
-                let (condition, acceptance) = match schedule.judge {
-                    JudgeMode::Prompt => (Some(prompt.clone()), None),
-                    JudgeMode::Until(condition) => (Some(condition.clone()), Some(condition)),
-                    JudgeMode::Forever => (None, None),
+                let (condition, acceptance) = match schedule.until {
+                    Some(condition) => (Some(condition.clone()), Some(condition)),
+                    None => (None, None),
                 };
                 let session = sessions::current(context)?.ok_or("Loop requires a live session")?;
+                save_stop_reason(None)?;
                 let run = Rc::new(Run {
                     session,
                     policy: RefCell::new(Policy::new(now(), schedule.interval, &self.config)),
@@ -588,7 +790,7 @@ impl Commands for Loop {
                 *self.run.borrow_mut() = Some(run);
                 match plugin_services::start_service(
                     "repeat",
-                    &mimir_plugin_sdk::json::encode(serde_json::Value::Null),
+                    &json::encode(serde_json::Value::Null),
                 ) {
                     Ok(service) => *self.service.borrow_mut() = Some(service),
                     Err(error) => {
@@ -596,7 +798,16 @@ impl Commands for Loop {
                         return Err(error);
                     }
                 }
-                "Loop started for this live session. Successful iterations are judged unless --forever was selected; use /loop stop to cancel only its pending iteration.".into()
+                let pace = match schedule.interval {
+                    Some(seconds) => format!("every {seconds}s"),
+                    None => format!(
+                        "about {}s after each turn settles (self-paced; a turn may pick its own delay with loop_control)",
+                        self.config.delay_seconds
+                    ),
+                };
+                format!(
+                    "Loop started {pace}: each run is a normal new turn in this conversation and can inspect everything before it; the loop stops itself with loop_control when its purpose is complete. /loop stop cancels only the loop's pending turn; /loop status reports progress."
+                )
             }
         };
         Ok(commands::CommandOutcome::Display(message))
@@ -627,7 +838,13 @@ impl Services for Loop {
             run.status.borrow_mut().clone_from(error);
             let _ = context.emit_diagnostic(plugin_runtime::Severity::Error, "loop-stopped", error);
         }
+        // A loop that stopped on its own (self-stop, judged condition, or
+        // cancellation) retires immediately so a fresh loop can start without
+        // /loop stop; explicit stops go through the stop handshake instead.
+        if result.is_ok() && run.policy.borrow().stopped {
+            self.retire(&run).await?;
+        }
         result
     }
 }
-mimir_plugin_sdk::export!(Loop, commands, services);
+mimir_plugin_sdk::export!(Loop, commands, tools, services);

@@ -240,7 +240,7 @@ fn flush_results(records: &mut Vec<Value>, pending: &mut Vec<Value>) {
     if pending.is_empty() {
         return;
     }
-    let blocks = pending.drain(..).collect::<Vec<_>>();
+    let blocks = std::mem::take(pending);
     records.push(user_record(Value::Array(blocks)));
 }
 
@@ -320,10 +320,10 @@ pub fn system_prompt(stable: Option<&str>, request_local: Option<&str>) -> Strin
     if !base.trim().is_empty() {
         parts.push(base.to_string());
     }
-    if let Some(local) = request_local {
-        if !local.trim().is_empty() {
-            parts.push(local.to_string());
-        }
+    if let Some(local) = request_local
+        && !local.trim().is_empty()
+    {
+        parts.push(local.to_string());
     }
     if parts.is_empty() {
         parts.push(DEFAULT_INSTRUCTIONS.to_string());

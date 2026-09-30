@@ -1,5 +1,11 @@
 # Interactive catalog SDK example
 
+Before building, complete the [packaged SDK setup](../../../README.md#packaged-sdk-setup).
+This TUI consumer now pins SDK **0.6.2** (`mimir:tui@5.0.0`); rebuild its Wasm
+component for the matching host. If local Cargo configuration still patches SDK
+0.6.0, pass `--config "patch.crates-io.mimir-plugin-sdk.path=\"$SDK_PACKAGE\""`
+to the build below, with `SDK_PACKAGE` pointing to the extracted 0.6.2 package.
+
 An ordinary session plugin demonstrating typed tabs, search fields, selectable
 lists, actions, progress, pinned headers/footers, and whole-region replacement.
 The small catalog contains real project documentation, not a bundled model manager.

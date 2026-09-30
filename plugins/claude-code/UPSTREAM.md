@@ -12,6 +12,14 @@ the tool-use-id correlation described above; everything else (the turn
 engine, stream translation, protocol, and shim) is written for Mimir's
 contracts. The upstream license is reproduced below for attribution.
 
+Native-delegation comparison also inspected upstream `227f5eb` (2026-09-23):
+its AskClaude separation from the inference provider, explicit model/thinking
+selection, and native result/error handling. Here a host-owned CLI process runs
+CC's own agent loop and retains CC's own session UUID; no pi scheduler, SDK npm
+wrapper, or mirrored transcript is introduced. The inference shim now retains
+results that arrive before the correlated MCP call, verified over real stdio/HTTP.
+
+
 MIT License
 
 Copyright (c) 2026 Eli Dickinson

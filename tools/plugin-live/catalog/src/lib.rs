@@ -70,6 +70,7 @@ impl Plugin for Catalog {
             aliases: Vec::new(),
             argument: human_commands::Argument::Optional("content | terminal | close".into()),
             order: 0,
+            availability: human_commands::Availability::IdleOnly,
         })?;
         Ok(Self {
             _command: command,
@@ -161,22 +162,18 @@ impl Catalog {
                         "Download selected document"
                     },
                 ),
-                if state.total > 0 && state.bytes <= state.total {
-                    ui::Block::Progress(ui::Progress {
-                        label: text(
-                            &state.status,
-                            if state.running {
-                                ui::Tone::Accent
-                            } else {
-                                ui::Tone::Normal
-                            },
-                        ),
-                        current: state.bytes,
-                        total: state.total,
-                    })
-                } else {
-                    ui::Block::Paragraph(text(&state.status, ui::Tone::Normal))
-                },
+                ui::Block::Progress(ui::Progress {
+                    label: text(
+                        &state.status,
+                        if state.running {
+                            ui::Tone::Accent
+                        } else {
+                            ui::Tone::Normal
+                        },
+                    ),
+                    current: state.bytes,
+                    total: (state.total > 0 && state.bytes <= state.total).then_some(state.total),
+                }),
             ]
         }
     }

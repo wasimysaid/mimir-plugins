@@ -7,12 +7,14 @@ build and install packages without rebuilding it.
 Packages: [claude-code](claude-code/README.md), [Loop](loop/README.md),
 [/btw](btw/README.md) and [unsloth-runner](unsloth-runner/README.md).
 
-The [Rust SDK](../crates/mimir-plugin-sdk/README.md) supplies the shared WIT
-bindings, callback exports, and JSON conversion. Its template is the starting
-point for a new plugin. These in-tree examples use a path dependency; the
-external template uses the SDK's release version. The SDK version is not a
-runtime compatibility gate: imported capability contracts and callback types
-are checked independently. See [compatibility](../crates/mimir-plugin-sdk/README.md#compatibility).
+The [Rust SDK](https://github.com/wasimysaid/mimir/blob/main/crates/mimir-plugin-sdk/README.md)
+supplies the shared WIT bindings, callback exports, and JSON conversion. Its
+template is the starting point for a new plugin. Before building these examples,
+follow the [packaged SDK setup](../README.md#packaged-sdk-setup); all examples
+consume that same extracted package through an explicit local Cargo override.
+The SDK version is not a runtime compatibility gate: imported capability contracts
+and callback types are checked independently. See
+[compatibility](https://github.com/wasimysaid/mimir/blob/main/crates/mimir-plugin-sdk/README.md#compatibility).
 
 
 The concise [capability cookbook](../docs/plugin-capabilities.md) maps providers,
@@ -63,7 +65,7 @@ locations. Absent override fields inherit the admitted invocation's values.
 A plugin taking over a native name still owns its presentation—ACP and TUI do
 not reconstruct headings from that name or arbitrary arguments.
 
-See [the SDK presentation example](../crates/mimir-plugin-sdk/README.md#tool-presentation).
+See [the SDK presentation example](https://github.com/wasimysaid/mimir/blob/main/crates/mimir-plugin-sdk/README.md#tool-presentation).
 Public rich content is typed and distinct from model content. Keep useful
 diagnostics visible and summaries short.
 

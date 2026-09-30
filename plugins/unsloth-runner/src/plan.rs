@@ -14,6 +14,10 @@ pub struct Config {
     pub scripts_root: Option<String>,
     pub python: Option<String>,
     pub max_jobs: Option<u32>,
+    pub workbench_root: Option<String>,
+    pub max_tasks: Option<u32>,
+    pub gpu_headroom_mib: Option<u64>,
+    pub gpu_workload_headroom_percent: Option<u32>,
 }
 
 impl Config {
@@ -37,6 +41,7 @@ impl Config {
 #[serde(deny_unknown_fields)]
 pub struct Request {
     pub route: String,
+    pub task_id: Option<String>,
     #[serde(default)]
     pub action: Option<String>,
     #[serde(default)]

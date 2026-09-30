@@ -1,5 +1,7 @@
 # Remote UI SDK example
 
+Before building, complete the [packaged SDK setup](../../../README.md#packaged-sdk-setup).
+
 This is a small localhost web UI plugin, not a built-in Mimir server. It uses
 ordinary Cargo dependencies (`serde`, `futures`, and `httparse`), WASI P3 sockets,
 and the SDK's session resources. It creates and reopens conversations in selected

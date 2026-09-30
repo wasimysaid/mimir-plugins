@@ -1,5 +1,11 @@
 # Native composer SDK example
 
+Before building, complete the [packaged SDK setup](../../../README.md#packaged-sdk-setup).
+This TUI consumer now pins SDK **0.6.2** (`mimir:tui@5.0.0`); rebuild its Wasm
+component for the matching host. If local Cargo configuration still patches SDK
+0.6.0, pass `--config "patch.crates-io.mimir-plugin-sdk.path=\"$SDK_PACKAGE\""`
+to the build below, with `SDK_PACKAGE` pointing to the extracted 0.6.2 package.
+
 An SDK-only plugin demonstrating native draft snapshots and revision-checked edits,
 an owned Ctrl+G shortcut bound to its existing Human Command, and bounded `#` issue
 completions rendered by Mimir's existing suggestion menu.

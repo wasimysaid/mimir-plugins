@@ -14,7 +14,7 @@ use mimir_plugin_sdk::raw::{
 };
 use mimir_plugin_sdk::wit_bindgen::StreamResult;
 use mimir_plugin_sdk::{
-    CallContext, Commands, Plugin, Services, Tools,
+    CallContext, Commands, LazySkills, Plugin, Services, Tools,
     exports::human_command_handler::{CommandOutcome, CommandRequest},
 };
 use serde::{Deserialize, Serialize};
@@ -28,6 +28,9 @@ const FOREGROUND_BUDGET: usize = 1024 * 1024;
 const RESULT_TEXT: usize = 12_000;
 
 struct Unsloth {
+    workbench: crate::workbench::host::Workbench,
+    _workbench_command: human_commands::Registration,
+    _skill: mimir_plugin_sdk::raw::prompt_context::Skill,
     config: Config,
     jobs: RefCell<BTreeMap<u64, Rc<Job>>>,
     next_id: std::cell::Cell<u64>,
@@ -381,10 +384,22 @@ impl Unsloth {
     async fn execute(&self, context: &CallContext, input: ai::JsonValue) -> Result<String, String> {
         let value = mimir_plugin_sdk::json::decode(input)?;
         let request: Request = serde_json::from_value(value).map_err(|error| error.to_string())?;
+        if let Some(id) = &request.task_id {
+            let ledger = crate::workbench::host::load()?;
+            ledger.task(id)?;
+        }
         let launch = plan::build(&self.config, &request)?;
         let evidence = Evidence::for_request(&request);
         if request.background.unwrap_or(true) {
-            return self.spawn_background(launch, evidence).await;
+            let result = self.spawn_background(launch, evidence).await?;
+            if let Some(id) = &request.task_id {
+                let label = format!("{}:{}", self.workbench.owner, self.next_id.get() - 1);
+                crate::workbench::host::change(|l| {
+                    l.task_mut(id)?.jobs.push(label.clone());
+                    Ok(())
+                })?;
+            }
+            return Ok(result);
         }
         self.run_foreground(context, launch, evidence).await
     }
@@ -518,6 +533,7 @@ fn unsloth_run_contribution() -> tool_catalog::Contribution {
                 "type": "object",
                 "properties": {
                     "route": {"type": "string", "enum": ["github", "notebook", "script"]},
+                    "task_id": {"type":"string", "description":"Optional workbench task association"},
                     "action": {"type": "string", "description": "github only: stage, cross-platform, runs, close, plan, load"},
                     "pr": {"type": "integer", "description": "positive PR number; stage/cross-platform/runs/close only"},
                     "staging": {"type": "string", "description": "github only: staging repo; reuse the stage value for cross-platform/runs/close"},
@@ -619,7 +635,7 @@ fn unsloth_job_contribution() -> tool_catalog::Contribution {
 }
 
 impl Plugin for Unsloth {
-    async fn activate(_: &CallContext) -> Result<Self, String> {
+    async fn activate(context: &CallContext) -> Result<Self, String> {
         let raw = plugin_runtime::configuration();
         let config = if raw.trim().is_empty() {
             Config::default()
@@ -627,8 +643,12 @@ impl Plugin for Unsloth {
             serde_json::from_str(&raw)
                 .map_err(|error| format!("Bad unsloth configuration: {error}"))?
         };
-        let tools =
-            tool_catalog::publish(vec![unsloth_run_contribution(), unsloth_job_contribution()])?;
+        let tools = tool_catalog::publish(vec![
+            unsloth_run_contribution(),
+            unsloth_job_contribution(),
+            workbench_tool(false),
+            workbench_tool(true),
+        ])?;
         let command = human_commands::add(&human_commands::Descriptor {
             name: "unsloth-jobs".into(),
             description: "List this session's Unsloth background jobs".into(),
@@ -637,7 +657,24 @@ impl Plugin for Unsloth {
             availability: human_commands::Availability::Any,
             order: 40,
         })?;
+        let workbench = crate::workbench::host::Workbench::new(context, &config)?;
+        let workbench_command = human_commands::add(&human_commands::Descriptor {
+            name: "unsloth-tasks".into(),
+            description: "Inspect durable Unsloth tasks".into(),
+            aliases: vec![],
+            argument: human_commands::Argument::Optional("task ID".into()),
+            availability: human_commands::Availability::Any,
+            order: 41,
+        })?;
+        let skill = mimir_plugin_sdk::raw::prompt_context::add_skill(
+            "unsloth-workbench",
+            "Coordinate Unsloth investigations, fixes, live validation, PR delivery and fork-mirror review",
+            40,
+        )?;
         Ok(Self {
+            workbench,
+            _workbench_command: workbench_command,
+            _skill: skill,
             config,
             jobs: RefCell::new(BTreeMap::new()),
             next_id: std::cell::Cell::new(1),
@@ -656,6 +693,20 @@ impl Tools for Unsloth {
         input: ai::ToolExecution,
     ) -> Result<ai::ToolResult, String> {
         let result = match handler {
+            "unsloth_task" => {
+                let request = mimir_plugin_sdk::json::from_wire(input.input)?;
+                self.workbench
+                    .task(context, request)
+                    .await
+                    .map(|v| serde_json::to_string_pretty(&v).unwrap())
+            }
+            "unsloth_environment" => {
+                let request = mimir_plugin_sdk::json::from_wire(input.input)?;
+                self.workbench
+                    .environment(context, request)
+                    .await
+                    .map(|v| serde_json::to_string_pretty(&v).unwrap())
+            }
             "unsloth_run" => self.execute(context, input.input).await,
             "unsloth_job" => {
                 let value = mimir_plugin_sdk::json::decode(input.input)?;
@@ -703,7 +754,23 @@ impl Tools for Unsloth {
 }
 
 impl Commands for Unsloth {
-    async fn command(&self, _: &CallContext, _: CommandRequest) -> Result<CommandOutcome, String> {
+    async fn command(
+        &self,
+        context: &CallContext,
+        request: CommandRequest,
+    ) -> Result<CommandOutcome, String> {
+        if request.name.ends_with("unsloth-tasks") {
+            let action = if request.tail.trim().is_empty() {
+                crate::workbench::model::TaskRequest::List
+            } else {
+                crate::workbench::model::TaskRequest::Inspect {
+                    id: request.tail.trim().into(),
+                }
+            };
+            return Ok(CommandOutcome::Display(
+                serde_json::to_string_pretty(&self.workbench.task(context, action).await?).unwrap(),
+            ));
+        }
         Ok(CommandOutcome::Display(self.job_list_text()))
     }
 }
@@ -715,6 +782,18 @@ impl Services for Unsloth {
         name: &str,
         input: ai::JsonValue,
     ) -> Result<(), String> {
+        if name == "workbench-task" {
+            return self
+                .workbench
+                .run_task(context, mimir_plugin_sdk::json::decode(input)?)
+                .await;
+        }
+        if name == "workbench-environment" {
+            return self
+                .workbench
+                .run_environment(context, mimir_plugin_sdk::json::decode(input)?)
+                .await;
+        }
         if name != "job" {
             return Err(format!("Unknown unsloth service: {name}"));
         }
@@ -777,4 +856,59 @@ impl Services for Unsloth {
     }
 }
 
-mimir_plugin_sdk::export!(Unsloth, tools, commands, services);
+fn workbench_tool(environment: bool) -> tool_catalog::Contribution {
+    let (name, summary, schema) = if environment {
+        (
+            "unsloth_environment",
+            "Prepare isolated task worktrees, reserve B200 memory/ports, launch and stop owned environments",
+            mimir_plugin_sdk::json::schema::<crate::workbench::model::EnvironmentRequest>(),
+        )
+    } else {
+        (
+            "unsloth_task",
+            "Create and control durable Unsloth tasks; record revision-bound evidence and PR publication receipts",
+            mimir_plugin_sdk::json::schema::<crate::workbench::model::TaskRequest>(),
+        )
+    };
+    let usage = if environment {
+        "Actions: prepare, reserve, launch, stop, inspect. id is the task ID. reserve without port reserves no port; supply a free explicit port for a server. launch uses argv in the task worktree, not a shell command; no cwd field. inspect requires id; there is no list action. Await stop/cleanup and inspect before reusing resources."
+    } else {
+        "Actions: create, list, inspect, archive, start, resume, steer, cancel, cleanup, pin, evidence, publication, review_round, checkpoint, finish. create takes spec; omit max_review_rounds unless needed (valid range 1–20, never zero). start takes id only; new instructions belong in spec.objective. pin takes revision AND base_revision AND comparison (current_main/original_pr/new_fix). evidence takes a nested evidence object; artifacts are absolute nonempty file paths inside the task evidence_root. finish takes id and summary only; put limitations in summary. checkpoint records a phase barrier, not completion. resume may include message with the next phase instructions; it reuses the saved conversation. steer is for active workers. There is no wait action: inspect for progress. Workers cannot create/start/resume tasks. Queued controls are not cleanup proof."
+    }.into();
+    tool_catalog::Contribution {
+        callback: agent_handlers::AgentInterceptor::new(name),
+        descriptor: tool_catalog::Descriptor {
+            name: name.into(), summary: summary.into(), usage,
+            input_schema: schema,
+            examples: crate::workbench::model::tool_examples(environment),
+            recovery: "Correct the named schema field and retry; an invalid call does not mean the action is unavailable. Inspect task state after interruptions. Never substitute local JSON for evidence/checkpoint tool records. Publish only within user authorization.".into(),
+            permission_level: tool_catalog::PermissionLevel::Execute,
+            use_scope: tool_catalog::UseScope::AllModes,
+            presentation: ai::ToolPresentation {
+                title: if environment { "Unsloth environment" } else { "Unsloth task" }.into(),
+                display_kind: mimir_plugin_sdk::raw::presentation::ToolDisplayKind::Status,
+                summary: None, locations: vec![],
+                result_state: mimir_plugin_sdk::raw::presentation::ToolResultState::Normal,
+                preview: mimir_plugin_sdk::raw::presentation::ToolPreviewPolicy::Compact,
+                subagent: None,
+            },
+        },
+        expected_generation: None,
+        pin_predecessor: false,
+    }
+}
+
+impl LazySkills for Unsloth {
+    async fn load_skill(
+        &self,
+        _: &CallContext,
+        request: mimir_plugin_sdk::exports::lazy_skill_handler::PromptRequest,
+    ) -> Result<String, String> {
+        if request.path.is_some() {
+            return Err("Workbench skill has no additional resources".into());
+        }
+        Ok(crate::workbench::model::SKILL.into())
+    }
+}
+
+mimir_plugin_sdk::export!(Unsloth, tools, commands, services, lazy_skills);

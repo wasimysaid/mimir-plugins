@@ -36,11 +36,18 @@ pub const MODELS: &[BridgeModel] = &[
         max_output_tokens: 64_000,
     },
     BridgeModel {
+        id: "opus5.5",
+        name: "Claude Opus 5.5",
+        cli: "claude-opus-5-5",
+        context_window: 1_000_000,
+        max_output_tokens: 128_000,
+    },
+    BridgeModel {
         id: "fable",
         name: "Claude Fable 5.1",
         cli: "claude-fable-5-1",
         context_window: 1_000_000,
-        max_output_tokens: 64_000,
+        max_output_tokens: 128_000,
     },
     BridgeModel {
         id: "haiku",
@@ -70,6 +77,12 @@ mod tests {
         for model in MODELS {
             assert_eq!(find(model.id).map(|found| found.cli), Some(model.cli));
         }
+    }
+
+    #[test]
+    fn opus_versions_are_explicit() {
+        assert_eq!(find("opus5.5").unwrap().cli, "claude-opus-5-5");
+        assert_eq!(find("opus").unwrap().cli, "claude-opus-5");
     }
 
     #[test]

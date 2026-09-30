@@ -8,6 +8,6 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-mimir-plugin-sdk = { path = "../../../crates/mimir-plugin-sdk" }
+mimir-plugin-sdk = "=0.6.0"
 
 [workspace]

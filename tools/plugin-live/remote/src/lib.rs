@@ -28,6 +28,7 @@ impl Plugin for Remote {
             aliases: Vec::new(),
             argument: human_commands::Argument::Optional("stop".into()),
             order: 0,
+            availability: human_commands::Availability::IdleOnly,
         })?;
         Ok(Self {
             _command: command,

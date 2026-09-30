@@ -2,7 +2,10 @@ use serde::Deserialize;
 
 pub const MIN_DELAY: u64 = 5;
 pub const MAX_INTERVAL: u64 = 86_400;
-pub const MAINTENANCE: &str = "Review the current task and workspace for useful maintenance or unfinished verification. Perform one bounded, safe next step and report the result. Do not invent work or repeat completed changes. If nothing needs attention, say so briefly.";
+/// The default prompt for bare `/loop`: continue unfinished conversation work
+/// first, then bounded maintenance. No new initiatives, and the loop may stop
+/// itself once nothing remains.
+pub const MAINTENANCE: &str = "Continue any unfinished work from this conversation, reusing what earlier turns already established. If nothing remains unfinished, review the workspace for unfinished verification or useful maintenance and perform one bounded, safe next step. Do not start new initiatives, invent work, or repeat completed changes. Irreversible actions are only permitted when they continue work the conversation already authorized. When nothing needs attention, stop the loop and say so briefly.";
 
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -69,58 +72,94 @@ pub enum JudgeReasoning {
 }
 
 #[derive(Debug, PartialEq)]
-pub enum JudgeMode {
-    Prompt,
-    Until(String),
-    Forever,
-}
-
-#[derive(Debug, PartialEq)]
 pub struct Schedule {
     pub interval: Option<u64>,
     pub prompt: String,
-    pub judge: JudgeMode,
+    /// `--until` acceptance condition; ordinary loops do not judge.
+    pub until: Option<String>,
+}
+/// One interval unit in natural form: `45m`, `45 min`, `45 minutes`.
+fn interval_multiplier(unit: &str) -> Option<u64> {
+    Some(match unit.trim().to_ascii_lowercase().as_str() {
+        "s" | "sec" | "secs" | "second" | "seconds" => 1,
+        "m" | "min" | "mins" | "minute" | "minutes" => 60,
+        "h" | "hr" | "hrs" | "hour" | "hours" => 3_600,
+        "d" | "day" | "days" => 86_400,
+        _ => return None,
+    })
+}
+/// Parse `<digits><unit>` into seconds within the schedule bounds.
+fn interval_seconds(digits: &str, unit: &str) -> Option<u64> {
+    digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(interval_multiplier(unit)?))
+        .filter(|seconds| (MIN_DELAY..=MAX_INTERVAL).contains(seconds))
+}
+/// Split one leading interval from the tail: `45m check`, `45 minutes check`.
+/// Unparseable prefixes stay part of the prompt.
+fn leading_interval(tail: &str) -> (Option<u64>, &str) {
+    let first = tail.split(char::is_whitespace).next().unwrap_or("");
+    if !first.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        return (None, tail);
+    }
+    let split = first
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(first.len());
+    let digits = &first[..split];
+    if split < first.len() {
+        // Digits and unit share one token: `45m`.
+        return match interval_seconds(digits, &first[split..]) {
+            Some(seconds) => (Some(seconds), tail[first.len()..].trim_start()),
+            None => (None, tail),
+        };
+    }
+    // Bare digits may precede a unit word: `45 minutes check`.
+    let rest = tail[first.len()..].trim_start();
+    let unit = rest.split(char::is_whitespace).next().unwrap_or("");
+    match interval_seconds(digits, unit) {
+        Some(seconds) => (Some(seconds), rest[unit.len()..].trim_start()),
+        None => (None, tail),
+    }
+}
+/// Split one trailing `every <interval>` clause: `check CI every 2 hours`.
+/// Only a whole trailing clause matches; inner phrases stay in the prompt.
+fn trailing_interval(body: &str) -> Option<(u64, &str)> {
+    let lower = body.to_ascii_lowercase();
+    let position = lower.rfind(" every ")?;
+    let clause = body[position + " every ".len()..].trim_start();
+    let (seconds, remainder) = leading_interval(clause);
+    (seconds.is_some() && remainder.trim().is_empty())
+        .then(|| (seconds.unwrap_or_default(), body[..position].trim()))
 }
 impl Schedule {
     pub fn parse(tail: &str) -> Result<Self, String> {
         let tail = tail.trim();
-        let (first, rest) = tail.split_once(char::is_whitespace).unwrap_or((tail, ""));
-        let interval = if first.as_bytes().first().is_some_and(u8::is_ascii_digit) {
-            let split = first
-                .find(|c: char| !c.is_ascii_digit())
-                .unwrap_or(first.len());
-            let (digits, unit) = first.split_at(split);
-            let multiplier = match unit {
-                "s" => 1,
-                "m" => 60,
-                "h" => 3600,
-                _ => {
-                    return Err(
-                        "Use a whole-number interval with s, m or h (for example 5m)".into(),
-                    );
-                }
-            };
-            let seconds = digits
-                .parse::<u64>()
-                .ok()
-                .and_then(|n| n.checked_mul(multiplier))
-                .filter(|n| (MIN_DELAY..=MAX_INTERVAL).contains(n))
-                .ok_or("Loop interval must be between 5s and 24h")?;
-            Some(seconds)
-        } else {
-            None
+        let stripped = tail.strip_prefix("every ").map(str::trim_start);
+        let (interval, body) = match stripped {
+            Some(rest) => match leading_interval(rest) {
+                (Some(seconds), remainder) => (Some(seconds), remainder),
+                // The word `every` belonged to the prompt after all.
+                (None, _) => (None, tail),
+            },
+            None => leading_interval(tail),
         };
-        let body = if interval.is_some() {
-            rest.trim()
-        } else {
-            tail
+        let (interval, body) = match interval {
+            None => match trailing_interval(body) {
+                Some((seconds, prompt)) => (Some(seconds), prompt),
+                None => (None, body),
+            },
+            Some(seconds) => (Some(seconds), body),
         };
-        let (judge, prompt) = if let Some(prompt) = body.strip_prefix("--forever") {
-            if !prompt.is_empty() && !prompt.starts_with(char::is_whitespace) {
-                return Err("Use `--forever <prompt>`".into());
-            }
-            (JudgeMode::Forever, prompt.trim())
-        } else if let Some(until) = body.strip_prefix("--until") {
+        if let Some(rest) = body.strip_prefix("--forever")
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            return Err(
+                "`--forever` is no longer needed: ordinary loops repeat until stopped, and `--until` still judges its condition"
+                    .into(),
+            );
+        }
+        let (until, prompt) = if let Some(until) = body.strip_prefix("--until") {
             if !until.starts_with(char::is_whitespace) {
                 return Err("Use `--until <condition> -- <prompt>`".into());
             }
@@ -136,9 +175,9 @@ impl Schedule {
             if condition.len() > 8192 {
                 return Err("Loop completion condition exceeds 8192 bytes".into());
             }
-            (JudgeMode::Until(condition.into()), prompt.trim())
+            (Some(condition.to_string()), prompt.trim())
         } else {
-            (JudgeMode::Prompt, body)
+            (None, body.trim())
         };
         if prompt.len() > 8192 {
             return Err("Loop prompt exceeds 8192 bytes".into());
@@ -146,7 +185,7 @@ impl Schedule {
         Ok(Self {
             interval,
             prompt: prompt.into(),
-            judge,
+            until,
         })
     }
 }
@@ -188,6 +227,10 @@ pub struct Policy {
     failure_delay: u64,
     max_failures: u32,
     max_judge_failures: u32,
+    /// A delay requested from inside a loop turn; applied when it settles.
+    requested_delay: Option<u64>,
+    /// A stop requested from inside a loop turn; applied when it settles.
+    stop_request: Option<String>,
 }
 impl Policy {
     pub fn new(now: u64, interval: Option<u64>, config: &Config) -> Self {
@@ -207,6 +250,8 @@ impl Policy {
             failure_delay: config.failure_delay_seconds,
             max_failures: config.max_failures,
             max_judge_failures: config.max_judge_failures,
+            requested_delay: None,
+            stop_request: None,
         }
     }
     pub fn begin(&mut self, now: u64) -> bool {
@@ -238,7 +283,29 @@ impl Policy {
     }
     pub fn stop_with_reason(&mut self, reason: impl Into<String>) {
         self.stopped = true;
+        self.stop_request = None;
+        self.requested_delay = None;
         self.stop_reason = Some(reason.into());
+    }
+    /// Whether the loop runs self-paced (no fixed interval).
+    pub fn is_self_paced(&self) -> bool {
+        self.interval.is_none()
+    }
+    /// Whether no turn is admitting or outstanding.
+    pub fn idle(&self) -> bool {
+        !self.admitting && self.receipt.is_none()
+    }
+    /// Stop the loop from inside one of its own turns; applied when that
+    /// turn settles so it can finish normally.
+    pub fn request_stop(&mut self, reason: impl Into<String>) {
+        if !self.stopped && self.stop_request.is_none() {
+            self.stop_request = Some(reason.into());
+        }
+    }
+    /// Pick the next self-paced delay from inside a loop turn, within the
+    /// schedule bounds.
+    pub fn request_delay(&mut self, delay_seconds: u64) {
+        self.requested_delay = Some(delay_seconds.clamp(MIN_DELAY, MAX_INTERVAL));
     }
     pub fn complete(
         &mut self,
@@ -250,6 +317,13 @@ impl Policy {
             return CompletionAction::Ignored;
         }
         self.receipt = None;
+        let requested_delay = self.requested_delay.take();
+        if let Some(reason) = self.stop_request.take()
+            && !self.stopped
+        {
+            self.stop_with_reason(reason);
+            return CompletionAction::Stopped;
+        }
         match completion {
             Completion::Cancelled => {
                 self.stop_with_reason("iteration was cancelled or interrupted");
@@ -264,7 +338,9 @@ impl Policy {
                         .submitted
                         .saturating_add(interval)
                         .max(now.saturating_add(MIN_DELAY)),
-                    None => now.saturating_add(self.delay),
+                    // Self-paced: the settled turn may pick its own delay;
+                    // otherwise wait the configured fallback.
+                    None => now.saturating_add(requested_delay.unwrap_or(self.delay)),
                 };
                 CompletionAction::Continue
             }
@@ -298,6 +374,12 @@ impl Policy {
             return CompletionAction::Ignored;
         }
         self.receipt = None;
+        if let Some(reason) = self.stop_request.take()
+            && !self.stopped
+        {
+            self.stop_with_reason(reason);
+            return CompletionAction::Stopped;
+        }
         match completion {
             Completion::Cancelled => {
                 self.stop_with_reason("verification was cancelled or interrupted");
@@ -442,92 +524,135 @@ mod tests {
     }
 
     #[test]
-    fn parse_intervals_modes_and_omissions() {
-        for (text, seconds) in [("5s hi", 5), ("5m hi", 300), ("24h hi", 86400)] {
+    fn natural_interval_forms_lead() {
+        for (text, seconds) in [
+            ("45m hi", 2_700),
+            ("45 minutes hi", 2_700),
+            ("every 45 minutes hi", 2_700),
+            ("every 45m hi", 2_700),
+            ("5s hi", 5),
+            ("30 seconds hi", 30),
+            ("2 hours hi", 7_200),
+            ("1h hi", 3_600),
+            ("24h hi", 86_400),
+        ] {
             assert_eq!(
-                Schedule::parse(text).unwrap(),
-                Schedule {
-                    interval: Some(seconds),
-                    prompt: "hi".into(),
-                    judge: JudgeMode::Prompt,
-                }
+                Schedule::parse(text).unwrap().interval,
+                Some(seconds),
+                "{text}"
             );
         }
-        assert_eq!(Schedule::parse("  ").unwrap().prompt, "");
-        assert_eq!(Schedule::parse("5m").unwrap().prompt, "");
-        assert_eq!(Schedule::parse("check status").unwrap().interval, None);
-        assert_eq!(
-            Schedule::parse("5m --until deployment is healthy -- check deploy").unwrap(),
-            Schedule {
-                interval: Some(300),
-                prompt: "check deploy".into(),
-                judge: JudgeMode::Until("deployment is healthy".into()),
-            }
-        );
-        assert_eq!(
-            Schedule::parse("--forever keep checking").unwrap(),
-            Schedule {
-                interval: None,
-                prompt: "keep checking".into(),
-                judge: JudgeMode::Forever,
-            }
-        );
+        assert_eq!(Schedule::parse("45m").unwrap().prompt, "");
+        assert_eq!(Schedule::parse("every 45 minutes").unwrap().prompt, "");
+        // Unparseable prefixes stay part of the prompt, not an error.
+        let schedule = Schedule::parse("45 bottles of spring water").unwrap();
+        assert_eq!(schedule.interval, None);
+        assert_eq!(schedule.prompt, "45 bottles of spring water");
+        // `every` that introduces no interval belongs to the prompt.
+        let schedule = Schedule::parse("every little thing").unwrap();
+        assert_eq!(schedule.interval, None);
+        assert_eq!(schedule.prompt, "every little thing");
+    }
+
+    #[test]
+    fn natural_interval_forms_trail() {
+        let schedule = Schedule::parse("check CI every 2 hours").unwrap();
+        assert_eq!(schedule.interval, Some(7_200));
+        assert_eq!(schedule.prompt, "check CI");
+        let schedule = Schedule::parse("watch the deploy every 30m").unwrap();
+        assert_eq!(schedule.interval, Some(1_800));
+        assert_eq!(schedule.prompt, "watch the deploy");
+        // Only a whole trailing clause matches; inner phrases stay.
+        let schedule = Schedule::parse("mention every 2 hours in the report").unwrap();
+        assert_eq!(schedule.interval, None);
+        assert_eq!(schedule.prompt, "mention every 2 hours in the report");
+        // A leading interval wins; a later `every` stays in the prompt.
+        let schedule = Schedule::parse("45m check CI every 2 hours").unwrap();
+        assert_eq!(schedule.interval, Some(2_700));
+        assert_eq!(schedule.prompt, "check CI every 2 hours");
+    }
+
+    #[test]
+    fn until_conditions_parse_and_forever_is_gone() {
+        let schedule = Schedule::parse("5m --until deployment is healthy -- check deploy").unwrap();
+        assert_eq!(schedule.interval, Some(300));
+        assert_eq!(schedule.until.as_deref(), Some("deployment is healthy"));
+        assert_eq!(schedule.prompt, "check deploy");
+        let schedule = Schedule::parse("--until tests pass --").unwrap();
+        assert_eq!(schedule.until.as_deref(), Some("tests pass"));
+        assert_eq!(schedule.prompt, "");
+        for text in [
+            "--until done",
+            "--until -- task",
+            "--forever keep checking",
+            "--forever task",
+        ] {
+            assert!(Schedule::parse(text).is_err(), "{text}");
+        }
+        assert!(Schedule::parse(&"x".repeat(8193)).is_err());
+        assert!(Schedule::parse(&format!("--until {} -- task", "x".repeat(8193))).is_err());
+        // Ordinary prompts carry no implicit judge.
+        let schedule = Schedule::parse("check status").unwrap();
+        assert_eq!(schedule.until, None);
         assert_eq!(Config::default().delay_seconds, 60);
         Config::default().validate().unwrap();
         assert!(!MAINTENANCE.is_empty());
     }
 
     #[test]
-    fn invalid_intervals_modes_and_configuration() {
-        for text in [
-            "0s",
-            "1s",
-            "5",
-            "1.5m",
-            "99d",
-            "25h",
-            "999999999999999999999999999h",
-            "--until done",
-            "--until -- task",
-            "--foreverish task",
-        ] {
-            assert!(Schedule::parse(text).is_err(), "{text}");
-        }
-        assert!(Schedule::parse(&"x".repeat(8193)).is_err());
-        assert!(Schedule::parse(&format!("--until {} -- task", "x".repeat(8193))).is_err());
-        assert!(
-            Config {
-                delay_seconds: 0,
-                ..config()
-            }
-            .validate()
-            .is_err()
+    fn self_stop_and_self_pace_settle_with_the_turn() {
+        let mut p = Policy::new(0, None, &config());
+        assert!(p.begin(0));
+        p.accepted("a".into());
+        p.request_delay(600);
+        p.request_stop("its purpose is complete");
+        assert_eq!(
+            p.complete("a", 100, Completion::Success),
+            CompletionAction::Stopped
         );
+        assert!(p.stopped);
         assert!(
-            Config {
-                failure_delay_seconds: 0,
-                ..config()
-            }
-            .validate()
-            .is_err()
+            p.stop_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("purpose"))
         );
-        assert!(
-            Config {
-                max_failures: 0,
-                ..config()
-            }
-            .validate()
-            .is_err()
+
+        // Self-paced fallback waits the configured delay after completion.
+        let mut p = Policy::new(0, None, &config());
+        assert!(p.begin(0));
+        p.accepted("b".into());
+        assert_eq!(
+            p.complete("b", 10, Completion::Success),
+            CompletionAction::Continue
         );
-        assert!(
-            Config {
-                judge_model: Some(" ".into()),
-                ..config()
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(serde_json::from_str::<Config>("{\"unknown\":true}").is_err());
+        assert_eq!(p.due, 10 + config().delay_seconds);
+
+        // A turn-requested delay replaces the fallback.
+        let mut p = Policy::new(0, None, &config());
+        assert!(p.begin(0));
+        p.accepted("c".into());
+        p.request_delay(600);
+        p.complete("c", 10, Completion::Success);
+        assert_eq!(p.due, 610);
+
+        // Fixed intervals keep their schedule; delays are a self-paced hint.
+        let mut p = Policy::new(0, Some(300), &config());
+        assert!(p.begin(0));
+        p.accepted("d".into());
+        p.request_delay(600);
+        p.complete("d", 10, Completion::Success);
+        assert_eq!(p.due, 300);
+        assert!(!p.is_self_paced());
+
+        // Requests clamp to the schedule bounds and are one-shot.
+        let mut p = Policy::new(0, None, &config());
+        p.request_delay(1);
+        assert_eq!(p.requested_delay, Some(MIN_DELAY));
+        p.request_delay(9_999_999);
+        assert_eq!(p.requested_delay, Some(MAX_INTERVAL));
+        p.accepted("e".into());
+        p.complete("e", 0, Completion::Cancelled);
+        assert_eq!(p.requested_delay, None, "a settled turn drains requests");
     }
 
     #[test]
@@ -652,5 +777,30 @@ mod tests {
                 .as_deref()
                 .is_some_and(|reason| reason.contains("2 consecutive times"))
         );
+    }
+
+    #[test]
+    fn configuration_bounds_are_strict() {
+        for config in [
+            Config {
+                delay_seconds: 0,
+                ..config()
+            },
+            Config {
+                failure_delay_seconds: 0,
+                ..config()
+            },
+            Config {
+                max_failures: 0,
+                ..config()
+            },
+            Config {
+                judge_model: Some(" ".into()),
+                ..config()
+            },
+        ] {
+            assert!(config.validate().is_err());
+        }
+        assert!(serde_json::from_str::<Config>("{\"unknown\":true}").is_err());
     }
 }

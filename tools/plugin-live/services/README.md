@@ -19,6 +19,8 @@ callback. Structured tool results use the SDK's JSON conversion helpers.
 
 ## Reproduce
 
+First complete the [packaged SDK setup](../../../README.md#packaged-sdk-setup).
+
 Prerequisites: built `target/debug/mimir`, Rust's `wasm32-wasip2` target,
 `wasm-tools`, Node/npm, and an existing normal ChatGPT provider login. Build the
 host before the guests. From the repository root, for each selected `probe`:

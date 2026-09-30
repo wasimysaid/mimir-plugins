@@ -6,3 +6,5 @@ pub mod plan;
 
 #[cfg(target_arch = "wasm32")]
 mod component;
+
+pub mod workbench;

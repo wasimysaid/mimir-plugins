@@ -1,33 +1,78 @@
 # Claude Code
 
-A Mimir plugin that turns the installed Claude Code CLI into a model provider
-and a native subagent. It contributes:
+One Rust/Wasm implementation with two independently installable surfaces:
 
-- the `claude-bridge` provider, with `sonnet`, `opus`, `fable`, and `haiku`
-  models running on the CLI's normal subscription login; and
-- the `claude-code` subagent profile, bound to `claude-bridge/sonnet`, so both
-  the main agent and the user can delegate coding work through Mimir's Agent
-  Runtime.
+- **`claude_code` tool** (`dev.mimir.claude-code-native`, session lifetime):
+  Mimir delegates a task to a real Claude Code session. **CC runs its own tools**,
+  edits files, runs commands, and returns its final report and session ID.
+- **`claude-bridge` provider** (`dev.mimir.claude-code`, runtime lifetime):
+  inference-only integration with `sonnet`, `opus`, `opus5.5`, `fable`, and `haiku`.
+  Its existing `claude-code` Agent Runtime profile remains pinned to Sonnet;
+  Mimir executes that profile's tools, not CC.
 
-Mimir stays authoritative over tools, permissions, history, compaction, and
-lifecycle. Claude supplies inference only: each model turn spawns one `claude`
-process in stream-json mode, and Claude's tool calls are executed by Mimir
-under Mimir's own policy. Claude never edits the workspace itself.
+Install the native package for orchestration. Install the bridge as well only if
+wanted. The two manifests share the same artifact; no separate scheduler,
+session database, npm dependency, or Claude-specific host API is needed.
 
 ## Requirements
 
-- The Claude Code CLI (`claude`) on `PATH`, logged in with your Claude
-  subscription. The bridge uses the CLI's existing login; it never reads
-  credentials and never switches to API-key billing.
-- Node.js (`node`) on `PATH`. The bridge embeds its own shim script, so no npm
-  install is needed.
+- Claude Code (`claude`) on `PATH`, logged in. CC handles authentication itself;
+  the plugin does not read credentials. Native calls clear inherited API-key,
+  third-party-provider, and effort selectors; CC's installed account still owns
+  authentication and billing. Tested with CLI 2.1.281.
+- Node.js (`node`) is needed only for the inference bridge's embedded MCP shim.
+  The provider/profile register only when both executables probe successfully.
+- Current packaged Mimir SDK **0.6.2** and a compatible Mimir host. Use a host
+  with graceful process cancellation (SIGTERM before forced group termination)
+  so CC can clean up its own separately grouped Bash children.
 
-The provider and profile register only when both executables probe
-successfully at activation. If either is missing the plugin is inert and the
-`claude-code` profile is unavailable, so the profile never outlives its
-backing provider.
+## Native delegation
+
+Ask Mimir to use **`claude_code`**, not `agent` with the inference-only
+`claude-code` profile. Example tool arguments:
+
+```json
+{
+  "prompt": "Implement the requested fix, run focused tests, and report the diff and results. Do not commit.",
+  "model": "opus5.5",
+  "reasoning_level": "medium",
+  "working_directory": "/absolute/path/to/repo",
+  "timeout_seconds": 600
+}
+```
+
+- Models: `sonnet` (default, Sonnet 5), `opus` (Opus 5), `opus5.5`, `fable`
+  (Fable 5.1), `haiku` (Haiku 4.5), or an exact `claude-*` model ID. Native
+  delegation does not depend on Mimir's model catalog or the parent's provider.
+- Effort: `off`, `minimal` (maps to `low`), `low`, `medium`, `high`, `xhigh`,
+  `max`; omitted uses CC's default. Unsupported model/effort combinations are
+  reported by CC, never silently replaced with another model.
+- `mode: "full"` is the default: CC's native tools with `bypassPermissions`
+  (permission skipping). Mimir does **not** approve each internal CC tool call.
+  Optional `mode: "read"` exposes only Read/Grep/Glob.
+- Provide a self-contained prompt; Mimir's conversation is not copied. CC uses
+  its own system prompt and repo instructions. Ambient settings, MCP servers,
+  skills, and auto-memory are disabled for predictable delegated tasks.
+- The call waits for CC's report. CC persists its transcript in its usual store.
+  Pass the returned `session_id` as `resume` with the same working directory to
+  continue—even from a later Mimir session. Supply model/effort again when
+  resuming; omitted model still means Sonnet. There is no mirrored plugin state.
+- Timeout defaults to 300 seconds (maximum 1800); `max_turns` defaults to 30
+  (maximum 100). CC background Bash is disabled. Mimir owns the process resource,
+  and the plugin awaits cleanup before returning. On Unix the host first gives
+  CC a bounded SIGTERM grace period; detached-child cleanup depends on CC's
+  signal handler, not process-tree containment. Cancellation/timeout does not
+  undo edits or delete CC transcripts. Do not overlap writes in the same scope.
+- Results include CC's `modelUsage` as `model_usage`, not just the requested
+  model label. Errors, turn limits, and permission denials are surfaced as failed
+  tool results; inspect partial work before retrying.
 
 ## Build and install
+
+First complete the [packaged SDK setup](../../README.md#packaged-sdk-setup)
+with SDK 0.6.2. If the repository's local Cargo override still points at an older
+SDK, pass `--config 'patch.crates-io.mimir-plugin-sdk.path="/absolute/extracted/mimir-plugin-sdk-0.6.2"'`
+to the Cargo commands below rather than changing other plugins' SDK selection.
 
 From the repository root:
 
@@ -42,6 +87,14 @@ cp plugins/claude-code/target/wasm32-wasip2/release/mimir_claude_code.wasm \
 cp plugins/claude-code/mimir-plugin.toml plugins/claude-code/LICENSE \
   plugins/claude-code/UPSTREAM.md plugins/claude-code/target/package/
 wasm-tools validate plugins/claude-code/target/package/plugin.wasm
+# Native delegation package (same Wasm, session-scoped manifest):
+mkdir -p plugins/claude-code/target/native-package
+cp plugins/claude-code/target/package/plugin.wasm plugins/claude-code/LICENSE \
+  plugins/claude-code/UPSTREAM.md plugins/claude-code/target/native-package/
+cp plugins/claude-code/native/mimir-plugin.toml \
+  plugins/claude-code/target/native-package/mimir-plugin.toml
+mimir plugin install plugins/claude-code/target/native-package
+# Optional: also retain the inference provider and its pinned subagent profile.
 mimir plugin install plugins/claude-code/target/package
 ```
 
@@ -57,7 +110,7 @@ runtime-scoped plugins; on older hosts the plugin reports a missing
 problems without activating the plugin. Remove it with
 `mimir plugin remove dev.mimir.claude-code`.
 
-## Selecting the models
+## Selecting inference-bridge models
 
 The `claude-code` profile binds itself to `claude-bridge/sonnet`; delegation
 needs no further configuration (the profile is contributed during plugin
@@ -102,11 +155,23 @@ The tool-use-id correlation between MCP `tools/call` requests and streamed
 
 ## Verification
 
-- `cargo test` covers the protocol both ways: stream-event translation,
-  history/stdin record conversion, tool-name stripping, shim control lines,
-  usage and stop-reason mapping, and the model catalog.
-- Live end-to-end checks ran against Mimir with the installed Claude Code CLI
-  on a subscription login: delegation through the `claude-code` profile,
-  multiple tool calls executed by Mimir, file changes, validation runs,
-  steering, cancellation, continuation, and usage reporting. Reproduce them
-  with `mimir run` in a disposable repository.
+```sh
+cargo test --locked --manifest-path plugins/claude-code/Cargo.toml
+node --test plugins/claude-code/tests/shim.test.cjs
+# Explicit live subscription usage; output path must not exist:
+python3 plugins/claude-code/tests/live_native.py /absolute/mimir \
+  /absolute/mimir_claude_code.wasm "$PWD/target/claude-live/new-run" \
+  --sdk /absolute/extracted/mimir-plugin-sdk-0.6.2 --live-orchestrator
+```
+
+Unit tests cover native argument validation, model/effort mapping, result failures,
+usage, history conversion, and stream translation. The Node regression exercises
+real shim stdio/HTTP for early tool results, retries, and ID correlation.
+The live script installs the package in isolated Mimir storage and runs real CC
+work in an owned clone of this repository, including edits/tests, continuation,
+Opus 5.5/medium, Sonnet/low, Fable/high, full-to-read resume, validation, and timeout
+while a real Bash command is running. `--live-orchestrator` additionally tests a
+real Sonnet Mimir parent delegating to native Opus. The script copies the
+Claude login into a private test HOME and removes that copied credential on exit.
+Transcripts, binary hashes, tool results, and the native-work diff remain under
+the specified `target/` directory. Normal tests never make live requests.
