@@ -1,4 +1,0 @@
-manifest_version = 1
-id = "dev.mimir.unsloth"
-version = "0.1.3"
-artifact = "plugin.wasm"
