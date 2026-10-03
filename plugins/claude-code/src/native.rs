@@ -3,31 +3,31 @@
 
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::{Value, json};
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ClaudeCode {
-    /// Self-contained task. Claude Code does not receive the Mimir conversation.
+    /// The complete task. Claude Code does not see this conversation.
     pub prompt: String,
-    /// sonnet (default), opus, opus5.5, fable, haiku, or an exact Claude model ID.
+    /// A short label for the task, shown to the user.
+    pub description: Option<String>,
+    /// sonnet (default), opus, opus5.5, fable, haiku, or an exact claude-* model ID.
     #[serde(default = "default_model")]
     pub model: String,
-    /// off, minimal (= low), low, medium, high, xhigh, or max. Omit for CC default.
+    /// off, minimal, low, medium, high, xhigh or max. Omit for Claude Code's default.
     pub reasoning_level: Option<String>,
-    /// full (default): CC's native tools with permission bypass; read: Read/Grep/Glob only.
+    /// full (default): Claude Code's own tools, without asking for approval.
+    /// read: only Read, Grep and Glob.
     #[serde(default)]
     pub mode: Mode,
-    /// Resume the returned Claude Code session UUID. Omit to start a fresh session.
+    /// A session_id from an earlier call, to continue that session.
     pub resume: Option<String>,
-    /// Absolute native repository path. Omit to use Mimir's working directory.
+    /// Absolute path to work in. Defaults to Mimir's working directory.
     pub working_directory: Option<String>,
-    /// Wall-clock limit, 1..1800 seconds; default 300. Timeout awaits process cleanup.
-    #[serde(default = "default_timeout")]
-    pub timeout_seconds: u32,
-    /// Maximum CC agent turns, 1..100; default 30. Hitting the limit is an error.
-    #[serde(default = "default_turns")]
-    pub max_turns: u32,
+    /// Stop after this many seconds. No limit by default.
+    pub timeout_seconds: Option<u32>,
+    /// Stop after this many turns; reaching it is a failure. No limit by default.
+    pub max_turns: Option<u32>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -40,12 +40,6 @@ pub enum Mode {
 
 fn default_model() -> String {
     "sonnet".into()
-}
-fn default_timeout() -> u32 {
-    300
-}
-fn default_turns() -> u32 {
-    30
 }
 
 impl ClaudeCode {
@@ -85,8 +79,8 @@ impl ClaudeCode {
         if self.prompt.trim().is_empty() {
             return Err("prompt must not be empty".into());
         }
-        if !(1..=1800).contains(&self.timeout_seconds) || !(1..=100).contains(&self.max_turns) {
-            return Err("timeout_seconds must be 1..1800 and max_turns must be 1..100".into());
+        if self.timeout_seconds == Some(0) || self.max_turns == Some(0) {
+            return Err("timeout_seconds and max_turns must be positive when supplied".into());
         }
         if self
             .working_directory
@@ -117,7 +111,9 @@ impl ClaudeCode {
         let mut args: Vec<String> = [
             "-p",
             "--output-format",
-            "json",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
             "--setting-sources",
             "",
             "--strict-mcp-config",
@@ -136,12 +132,13 @@ impl ClaudeCode {
             },
             "--model",
             model,
-            "--max-turns",
-            &self.max_turns.to_string(),
         ]
         .into_iter()
         .map(str::to_string)
         .collect();
+        if let Some(turns) = self.max_turns {
+            args.extend(["--max-turns".into(), turns.to_string()]);
+        }
         if self.mode == Mode::Read {
             args.extend(["--allowedTools".into(), "Read,Grep,Glob".into()]);
         }
@@ -180,40 +177,12 @@ fn valid_session_id(value: &str) -> bool {
         })
 }
 
-/// Return CC's own result and usage, including served-model keys. Do not turn
-/// a permission denial, budget/turn limit, or success-shaped is_error into success.
-pub fn report(stdout: &[u8], success: bool, stderr: &[u8]) -> Result<Value, String> {
-    let value: Value = serde_json::from_slice(stdout).map_err(|error| {
-        format!(
-            "Claude Code returned invalid JSON ({error}); stderr: {}",
-            String::from_utf8_lossy(stderr)
-        )
-    })?;
-    if value.get("type").and_then(Value::as_str) != Some("result") {
-        return Err("Claude Code did not return a terminal result".into());
-    }
-    let denials = value.get("permission_denials").and_then(Value::as_array);
-    let failed = !success
-        || value.get("is_error").and_then(Value::as_bool) == Some(true)
-        || value.get("subtype").and_then(Value::as_str) != Some("success")
-        || denials.is_some_and(|items| !items.is_empty());
-    Ok(json!({
-        "is_error": failed,
-        "session_id": value.get("session_id"),
-        "result": value.get("result"),
-        "subtype": value.get("subtype"),
-        "errors": value.get("errors").or_else(|| value.get("error")),
-        "permission_denials": value.get("permission_denials"),
-        "num_turns": value.get("num_turns"),
-        "usage": value.get("usage"),
-        "model_usage": value.get("modelUsage"),
-        "stderr": if failed { String::from_utf8_lossy(stderr).to_string() } else { String::new() },
-    }))
-}
-
 #[cfg(test)]
 mod tests {
+    use serde_json::{Value, json};
+
     use super::*;
+
     fn request(extra: Value) -> ClaudeCode {
         let mut value = json!({"prompt":"Inspect this repo"});
         value
@@ -266,6 +235,24 @@ mod tests {
     }
 
     #[test]
+    fn execution_defaults_do_not_impose_turn_or_wall_clock_limits() {
+        let args = request(json!({})).arguments().unwrap();
+        assert!(!args.iter().any(|arg| arg == "--max-turns"), "{args:?}");
+        let args = request(json!({"max_turns":null,"timeout_seconds":null}))
+            .arguments()
+            .unwrap();
+        assert!(!args.iter().any(|arg| arg == "--max-turns"));
+    }
+
+    #[test]
+    fn explicit_limits_above_the_old_ceilings_are_preserved() {
+        let args = request(json!({"max_turns":150,"timeout_seconds":3600}))
+            .arguments()
+            .unwrap();
+        assert!(args.windows(2).any(|pair| pair == ["--max-turns", "150"]));
+    }
+
+    #[test]
     fn malformed_inputs_are_rejected_before_starting_work() {
         for extra in [
             json!({"prompt":" "}),
@@ -273,7 +260,6 @@ mod tests {
             json!({"reasoning_level":"bogus"}),
             json!({"resume":"other-session"}),
             json!({"timeout_seconds":0}),
-            json!({"timeout_seconds":1801}),
             json!({"max_turns":0}),
             json!({"working_directory":"relative"}),
         ] {
@@ -296,31 +282,5 @@ mod tests {
             .arguments()
             .unwrap();
         assert!(args.windows(2).any(|w| w == ["--thinking", "disabled"]));
-    }
-    #[test]
-    fn results_preserve_actual_model_usage_and_failures() {
-        let mut value = json!({"type":"result","subtype":"success","is_error":false,"result":"done","session_id":"id","modelUsage":{"claude-opus-5-5":{"outputTokens":12}}});
-        let parse =
-            |v: &Value, status| report(v.to_string().as_bytes(), status, b"diagnostic").unwrap();
-        assert_eq!(
-            parse(&value, true)["model_usage"]["claude-opus-5-5"]["outputTokens"],
-            12
-        );
-        assert_eq!(parse(&value, false)["is_error"], true);
-        value["is_error"] = json!(true);
-        assert_eq!(parse(&value, true)["is_error"], true);
-        value["is_error"] = json!(false);
-        value["subtype"] = json!("error_max_turns");
-        value["errors"] = json!(["turn limit"]);
-        assert_eq!(parse(&value, true)["errors"], json!(["turn limit"]));
-        assert_eq!(parse(&value, true)["is_error"], true);
-        value["subtype"] = json!("success");
-        value["permission_denials"] = json!([{"tool_name":"Write"}]);
-        assert_eq!(parse(&value, true)["is_error"], true);
-        assert!(
-            report(b"not json", false, b"bad model")
-                .unwrap_err()
-                .contains("bad model")
-        );
     }
 }

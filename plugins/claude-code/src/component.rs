@@ -23,22 +23,28 @@ use crate::convert::{
 use crate::events::{self, MimirEvent, Usage};
 use crate::models;
 use crate::profile;
-use futures::FutureExt;
+use futures::{
+    FutureExt,
+    future::{LocalBoxFuture, Shared},
+    lock::{Mutex, OwnedMutexGuard},
+};
 use mimir_plugin_sdk::raw::agent_types as ai;
 use mimir_plugin_sdk::raw::{
-    agent_runtime, model_runtime, plugin_runtime, process, provider_catalog,
+    agent_runtime, model_runtime, plugin_runtime, process, provider_catalog, tool_catalog,
 };
 use mimir_plugin_sdk::wit_bindgen::{
     FutureReader, FutureWriter, StreamReader, StreamResult, StreamWriter,
 };
 use mimir_plugin_sdk::{
-    CallContext, ModelProvider, Plugin, export, exports::provider_handler, json, wit_bindgen,
-    wit_future, wit_stream,
+    CallContext, ModelProvider, Plugin, Tool, export_raw,
+    exports::{lifecycle, provider_handler, tool_execution_handler},
+    json, wit_bindgen, wit_future, wit_stream,
 };
 use serde_json::Value;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
+use std::sync::{Arc, Weak};
 use wasip3::clocks::monotonic_clock as clock;
 
 const SHIM_JS: &str = include_str!("shim.js");
@@ -62,9 +68,28 @@ pub struct ClaudeCodePlugin {
 #[derive(Default)]
 struct Engine {
     runs: RefCell<HashMap<String, Rc<Run>>>,
+    /// Admission is serialized per key, not across independent conversations.
+    /// The pump never acquires these locks: it must settle a retiring run while
+    /// an inference callback holds admission and awaits that same cleanup.
+    transitions: RefCell<HashMap<String, Weak<Mutex<()>>>>,
 }
 
 impl Engine {
+    async fn transition(&self, key: &str) -> OwnedMutexGuard<()> {
+        let lock = {
+            let mut transitions = self.transitions.borrow_mut();
+            transitions.retain(|_, lock| lock.strong_count() > 0);
+            match transitions.get(key).and_then(Weak::upgrade) {
+                Some(lock) => lock,
+                None => {
+                    let lock = Arc::new(Mutex::new(()));
+                    transitions.insert(key.to_string(), Arc::downgrade(&lock));
+                    lock
+                }
+            }
+        };
+        lock.lock_owned().await
+    }
     fn lookup(&self, key: &str) -> Option<Rc<Run>> {
         self.runs.borrow().get(key).cloned()
     }
@@ -73,11 +98,12 @@ impl Engine {
         self.runs.borrow_mut().insert(key.to_string(), run);
     }
 
-    /// Retire the run mapped for `key`, if any, and remove it from the map.
+    /// Keep the old run discoverable until awaited cleanup finishes. If the
+    /// requesting callback is cancelled, its successor still joins retirement.
     async fn retire(&self, key: &str) {
-        let run = self.runs.borrow_mut().remove(key);
-        if let Some(run) = run {
+        if let Some(run) = self.lookup(key) {
             run.retire("replaced by a new turn").await;
+            self.remove_if_same(key, &run);
         }
     }
 
@@ -104,13 +130,16 @@ struct RunState {
     claude_stdin: Option<Stdin>,
     shim_stdin: Option<Stdin>,
     sink: Option<Sink>,
+    /// Identifies a request even while the pump owns its sink across a write.
+    sink_generation: u64,
     /// Tool use ids whose MCP calls are parked, waiting for Mimir's result.
     pending: HashSet<String>,
     /// An assistant message is streaming into the current sink.
     round_open: bool,
     /// The turn reached a terminal stop; the process is winding down.
     turn_ended: bool,
-    retired: bool,
+    /// All retirement callers await the same process cleanup, including races.
+    retirement: Option<Shared<LocalBoxFuture<'static, ()>>>,
     last_usage: Option<Usage>,
     last_activity: u64,
     /// Ring of recent shim/claude diagnostic lines quoted in failures.
@@ -140,10 +169,11 @@ impl Run {
                 claude_stdin: Some(claude_stdin),
                 shim_stdin: Some(shim_stdin),
                 sink: None,
+                sink_generation: 0,
                 pending: HashSet::new(),
                 round_open: false,
                 turn_ended: false,
-                retired: false,
+                retirement: None,
                 last_usage: None,
                 last_activity: clock::now(),
                 recent_logs: VecDeque::new(),
@@ -152,7 +182,7 @@ impl Run {
     }
 
     fn retired(&self) -> bool {
-        self.state.borrow().retired
+        self.state.borrow().retirement.is_some()
     }
 
     fn round_open(&self) -> bool {
@@ -192,31 +222,35 @@ impl Run {
         format!("{message}\nrecent bridge activity:\n{tail}")
     }
 
-    /// Attach a fresh sink for a new model request; any sink still open from
-    /// a superseded request is failed so the host never waits on it.
-    async fn open_sink(&self) -> SinkHandle {
-        let superseded = {
+    /// Reject stale requests both before and after settling a superseded sink.
+    /// Admission and publication happen under one borrow, with no later await.
+    async fn open_sink(&self) -> Option<SinkHandle> {
+        let (superseded, generation) = {
             let mut state = self.state.borrow_mut();
-            let taken = state.sink.take();
-            state.last_activity = clock::now();
-            taken
+            if state.retirement.is_some() || state.turn_ended {
+                return None;
+            }
+            state.sink_generation += 1;
+            (state.sink.take(), state.sink_generation)
         };
-        // A sink still open from a superseded request is failed so the host
-        // never waits on it; the write happens outside the borrow so the
-        // pump can keep running while the host consumes it.
         if let Some(mut sink) = superseded {
             complete_sink(&mut sink, failed_outcome("superseded by a new request")).await;
         }
+        let mut state = self.state.borrow_mut();
+        if state.retirement.is_some() || state.turn_ended || state.sink_generation != generation {
+            return None;
+        }
         let (events, events_reader) = wit_stream::new::<ai::ModelStreamEvent>();
         let (completion, completion_reader) = wit_future::new(cancelled_outcome);
-        self.state.borrow_mut().sink = Some(Sink {
+        state.sink = Some(Sink {
             events,
             completion: Some(completion),
         });
-        SinkHandle {
+        state.last_activity = clock::now();
+        Some(SinkHandle {
             events: events_reader,
             completion: completion_reader,
-        }
+        })
     }
 
     /// True when at least one executed result corresponds to a parked call.
@@ -276,17 +310,25 @@ impl Run {
     /// Write one model event into the current sink. Returns false when the
     /// host stopped reading, meaning the request was cancelled.
     async fn write_event(&self, event: ai::ModelStreamEvent) -> bool {
-        let sink = self.state.borrow_mut().sink.take();
+        let (sink, generation) = {
+            let mut state = self.state.borrow_mut();
+            (state.sink.take(), state.sink_generation)
+        };
         let Some(mut sink) = sink else { return true };
         let delivered = sink.events.write_one(event).await.is_none();
-        if delivered {
+        let still_current = {
+            let state = self.state.borrow();
+            state.retirement.is_none() && state.sink_generation == generation
+        };
+        if delivered && still_current {
             self.state.borrow_mut().sink = Some(sink);
         } else {
-            // The host stopped reading events; complete the request as
-            // cancelled so the outcome future never resolves to a drop.
+            // A suspended writer must not resurrect a retired request or
+            // overwrite a newer sink. A dropped superseded reader does not
+            // cancel the newer request that replaced it.
             complete_sink(&mut sink, cancelled_outcome()).await;
         }
-        delivered
+        delivered || !still_current
     }
 
     /// Close the current assistant message and complete the request.
@@ -336,41 +378,46 @@ impl Run {
     }
 
     async fn retire(&self, reason: &str) {
-        let orphaned = {
+        let retirement = {
             let mut state = self.state.borrow_mut();
-            if state.retired {
-                return;
+            if let Some(retirement) = &state.retirement {
+                retirement.clone()
+            } else {
+                state.round_open = false;
+                state.sink_generation += 1;
+                state.claude_stdin = None;
+                state.shim_stdin = None;
+                let orphaned = state.sink.take();
+                let claude = state.claude_child.take();
+                let shim = state.shim_child.take();
+                let reason = reason.to_string();
+                let retirement = async move {
+                    if let Some(mut sink) = orphaned {
+                        // Every accepted request receives a terminal outcome.
+                        complete_sink(&mut sink, failed_outcome(&reason)).await;
+                    }
+                    // Await both owned processes; requesting cancellation or
+                    // dropping handles is not evidence of completed recovery.
+                    futures::join!(
+                        async {
+                            if let Some(child) = claude {
+                                let _ = child.cancel().await;
+                            }
+                        },
+                        async {
+                            if let Some(child) = shim {
+                                let _ = child.cancel().await;
+                            }
+                        },
+                    );
+                }
+                .boxed_local()
+                .shared();
+                state.retirement = Some(retirement.clone());
+                retirement
             }
-            state.retired = true;
-            state.round_open = false;
-            state.sink.take()
         };
-        if let Some(mut sink) = orphaned {
-            // The host awaits an outcome for every accepted request; dropping
-            // the writer without one surfaces as an opaque stream error
-            // instead of this reason.
-            complete_sink(&mut sink, failed_outcome(reason)).await;
-        }
-        let (claude, shim) = {
-            let mut state = self.state.borrow_mut();
-            (state.claude_child.take(), state.shim_child.take())
-        };
-        // Cancelling the children reaps them; the stdin writers close EOF.
-        if claude.is_some() || shim.is_some() {
-            wit_bindgen::spawn_local(async move {
-                if let Some(child) = claude {
-                    let _ = child.cancel().await;
-                }
-                if let Some(child) = shim {
-                    let _ = child.cancel().await;
-                }
-            });
-        }
-        {
-            let mut state = self.state.borrow_mut();
-            state.claude_stdin = None;
-            state.shim_stdin = None;
-        }
+        retirement.await;
     }
 
     /// Periodic maintenance: cancellation probes and the idle watchdog.
@@ -686,6 +733,9 @@ when Mimir started"
             .clone()
             .unwrap_or_else(|| format!("operation:{}", invocation.operation_id));
 
+        // Hold admission through continuation, retirement, startup and publication.
+        // Independent conversations and the retiring run's pump remain unblocked.
+        let _transition = self.engine.transition(&key).await;
         // Continue the live turn when Mimir is delivering results for calls
         // Claude Code dispatched, or steering text for the active round.
         if let Some(run) = self.engine.lookup(&key)
@@ -700,17 +750,20 @@ when Mimir started"
                 // before restarting the turn.
                 await_pending(&run, &turn_input.tool_results).await;
             }
-            if !turn_input.tool_results.is_empty() && run.matches_pending(&turn_input.tool_results)
-            {
+            // The pump may retire this run during the pending-notice wait.
+            let continuing = !run.retired()
+                && !run.turn_ended()
+                && ((!turn_input.tool_results.is_empty()
+                    && run.matches_pending(&turn_input.tool_results))
+                    || (turn_input.tool_results.is_empty() && !turn_input.steers.is_empty()));
+            if continuing {
                 run.deliver_turn(&turn_input.tool_results, &turn_input.steers)
                     .await;
-                let handle = run.open_sink().await;
-                return Ok(handle.response());
-            }
-            if turn_input.tool_results.is_empty() && !turn_input.steers.is_empty() {
-                run.deliver_turn(&[], &turn_input.steers).await;
-                let handle = run.open_sink().await;
-                return Ok(handle.response());
+                // Delivery can suspend too. open_sink revalidates retirement
+                // before admitting a response; a stale turn is rebuilt below.
+                if let Some(handle) = run.open_sink().await {
+                    return Ok(handle.response());
+                }
             }
         }
 
@@ -718,7 +771,10 @@ when Mimir started"
         self.engine.retire(&key).await;
         let run = start_turn(context, &self.engine, &key, &request_dto, model.cli).await?;
         self.engine.insert(&key, run.clone());
-        let handle = run.open_sink().await;
+        let handle = run
+            .open_sink()
+            .await
+            .ok_or_else(|| "claude-bridge turn retired before accepting its request".to_string())?;
         Ok(handle.response())
     }
 }
@@ -1078,6 +1134,10 @@ fn spawn_pump(
                 }
             }
         }
+        // A concurrent request may have started retirement. Join its cleanup
+        // before the pump releases its last reference to this run.
+        run.retire("turn pump stopped").await;
+        engine.remove_if_same(&run.key, &run);
     });
 }
 
@@ -1264,4 +1324,80 @@ async fn handle_shim_line(run: &Rc<Run>, line: &str) {
     }
 }
 
-export!(ClaudeCodePlugin, tools: [crate::native::ClaudeCode], provider);
+// Native execution must observe cancellation itself and finish awaited cleanup.
+// The SDK's typed-tool adapter instead drops Tool::run on cancellation, including
+// while child.cancel() is pending. Keep the typed schema/result conversion, but
+// export this callback raw rather than placing a second cancellation race around it.
+struct Callbacks;
+
+thread_local! {
+    static STATE: OnceCell<Rc<ClaudeCodePlugin>> = const { OnceCell::new() };
+    static TOOLS: RefCell<Option<tool_catalog::Registration>> = const { RefCell::new(None) };
+}
+
+fn plugin() -> Rc<ClaudeCodePlugin> {
+    STATE.with(|state| state.get().expect("plugin is activated").clone())
+}
+
+impl lifecycle::Guest for Callbacks {
+    async fn activate(context: &CallContext) {
+        mimir_plugin_sdk::__initialize_wasi();
+        let Some(result) =
+            mimir_plugin_sdk::__cancellable(context, ClaudeCodePlugin::activate(context)).await
+        else {
+            return;
+        };
+        let plugin = result.unwrap_or_else(|error| panic!("plugin activation failed: {error}"));
+        STATE.with(|state| {
+            assert!(state.set(Rc::new(plugin)).is_ok(), "plugin activates once");
+        });
+        if mimir_plugin_sdk::has(mimir_plugin_sdk::Capability::ToolCatalog) {
+            let registration =
+                tool_catalog::publish(vec![mimir_plugin_sdk::tool::__contribution::<
+                    crate::native::ClaudeCode,
+                >()])
+                .unwrap_or_else(|error| panic!("tool publication failed: {error}"));
+            TOOLS.with(|slot| *slot.borrow_mut() = Some(registration));
+        }
+    }
+}
+
+impl provider_handler::Guest for Callbacks {
+    fn get_provider() -> mimir_plugin_sdk::raw::provider_handlers::Provider {
+        mimir_plugin_sdk::raw::provider_handlers::Provider::new()
+    }
+
+    async fn infer(
+        _: &mimir_plugin_sdk::raw::provider_handlers::Provider,
+        context: &CallContext,
+        invocation: provider_handler::Invocation,
+        request: ai::ModelRequest,
+    ) -> Result<provider_handler::Response, String> {
+        mimir_plugin_sdk::__cancellable(context, plugin().infer(context, invocation, request))
+            .await
+            .unwrap_or_else(|| Err("provider inference cancelled".into()))
+    }
+}
+
+impl tool_execution_handler::Guest for Callbacks {
+    async fn intercept_tool_execution(
+        handler: &mimir_plugin_sdk::raw::agent_handlers::AgentInterceptor,
+        context: &CallContext,
+        input: ai::ToolExecution,
+    ) -> Result<ai::ToolResult, String> {
+        if handler.id() != crate::native::ClaudeCode::NAME {
+            return Err(format!(
+                "no tool is registered for handler {}",
+                handler.id()
+            ));
+        }
+        Ok(mimir_plugin_sdk::tool::__run::<crate::native::ClaudeCode>(
+            &plugin(),
+            context,
+            input.input,
+        )
+        .await)
+    }
+}
+
+export_raw!(Callbacks, provider_handler, tool_execution_handler);

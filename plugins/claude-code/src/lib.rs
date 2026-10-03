@@ -11,6 +11,7 @@ mod convert;
 mod events;
 mod models;
 mod native;
+mod native_stream;
 mod profile;
 
 #[cfg(target_arch = "wasm32")]

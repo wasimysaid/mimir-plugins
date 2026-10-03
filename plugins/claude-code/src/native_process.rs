@@ -1,21 +1,35 @@
-//! Foreground native CC calls. No retained jobs, detached futures, or scheduler.
+//! Foreground native CC execution, presented as a subagent row.
+//! All I/O and timers live inside this callback; recovery is awaited.
 
-use crate::native::{self, ClaudeCode};
+use std::cell::RefCell;
+
+use crate::{
+    native::{ClaudeCode, Mode},
+    native_stream::{self, Ending, NativeStream, Outcome},
+};
 use futures::FutureExt;
 use mimir_plugin_sdk::wit_bindgen::StreamResult;
 use mimir_plugin_sdk::{
     CallContext, Tool,
-    raw::{agent_types, process},
-    tool, wit_stream,
+    raw::{agent_types, process, session_control},
+    tool::{self, ToolDisplayKind, ToolPreviewPolicy},
+    tool_updates::{self, SubagentRunPresentation, SubagentRunStatus},
+    wit_stream,
 };
 use wasip3::clocks::monotonic_clock;
 
 impl Tool for ClaudeCode {
     type Plugin = crate::component::ClaudeCodePlugin;
     const NAME: &'static str = "claude_code";
-    const DESCRIPTION: &'static str = "Delegate a self-contained task to a real Claude Code session using CC's own tools, not Mimir's. Waits and returns its report, session_id, and served-model usage. Set model (sonnet, opus5.5, fable, opus, haiku or exact ID) and reasoning_level. Default full mode uses CC's tools with permission bypass for authorized coding work; optional read mode only permits Read/Grep/Glob. Sessions persist in Claude Code's store; pass resume to continue in the same working_directory. Mimir history is not forwarded. Do not overlap writes to the same files. Cancellation/timeout stops owned work but does not undo edits. Distinct from the inference-only claude-code Agent Runtime profile.";
+    const DESCRIPTION: &'static str = "Run a task in Claude Code, Anthropic's coding agent, with its own tools. Waits for it to finish and returns its final report, then a status line with its session_id. Claude Code does not see this conversation: give it a complete prompt. To continue a session, pass its session_id as resume with the same working_directory. Full mode (default) lets it edit files and run commands without asking and needs Build mode; read mode only reads files. Its report is its own account: check the work before relying on it. Do not run two tasks that write to the same directory at once. Not the claude-code agent profile, which runs Mimir's tools on a Claude model.";
     const PERMISSION: tool::PermissionLevel = tool::PermissionLevel::Execute;
-    const USE_SCOPE: tool::UseScope = tool::UseScope::AllModes;
+
+    fn presentation() -> agent_types::ToolPresentation {
+        agent_types::ToolPresentation {
+            preview: ToolPreviewPolicy::Compact,
+            ..tool::presentation("Claude Code", ToolDisplayKind::Agent)
+        }
+    }
 
     async fn run(
         self,
@@ -23,15 +37,40 @@ impl Tool for ClaudeCode {
         context: &CallContext,
     ) -> Result<agent_types::ToolResult, String> {
         let arguments = self.arguments()?;
+        // Execute is an approval/catalog classification, not a Plan boundary.
+        // Native CC writes bypass Mimir's internal tool admission; enforce full
+        // mode here, once, before starting any process. Read is Plan eligible.
+        if self.mode == Mode::Full {
+            let session = session_control::current(context)
+                .map_err(|error| format!("could not resolve the Claude Code session: {error:?}"))?
+                .ok_or("Claude Code full mode requires a Mimir Build session")?;
+            let state = session.state(context).await.map_err(|error| {
+                format!("could not check the Claude Code session mode: {error:?}")
+            })?;
+            if state.configuration.mode != session_control::Mode::Build {
+                return Err("Claude Code full mode is unavailable in Mimir Plan mode; use read mode or switch to Build".into());
+            }
+        }
+        let started = monotonic_clock::now();
+        let state = RefCell::new(NativeStream::default());
+        let diagnostics = RefCell::new(Diagnostics::default());
+        let publish = |status| report_run(context, &self, &state.borrow(), started, status);
+        publish(SubagentRunStatus::Running);
         let (mut stdin, stdin_reader) = wit_stream::new::<u8>();
-        let running = process::start(
+        let process::Running {
+            child,
+            stdout,
+            stderr,
+            stdin_completion,
+            completion,
+        } = process::start(
             context,
             &process::StartOptions {
                 program: "claude".into(),
                 arguments,
                 working_directory: self.working_directory.clone(),
-                // CC owns credentials and sessions. Prevent ambient API/provider
-                // and effort selectors from silently overriding this task.
+                // CC owns credentials and sessions. Pin the task's explicit
+                // effort and retain the existing native account boundary.
                 environment: self
                     .environment()
                     .into_iter()
@@ -41,18 +80,12 @@ impl Tool for ClaudeCode {
             Some(stdin_reader),
         )
         .map_err(|error| format!("could not start Claude Code: {error:?}"))?;
-        let process::Running {
-            child,
-            stdout,
-            stderr,
-            stdin_completion,
-            completion,
-        } = running;
-        // Drop unfinished I/O futures before awaiting process recovery.
-        let result = {
-            let work = async {
+
+        // This block drops every unfinished I/O/timer future before recovery.
+        let ending = {
+            let io = async {
                 let send = async {
-                    let remaining = stdin.write_all(self.prompt.into_bytes()).await;
+                    let remaining = stdin.write_all(self.prompt.as_bytes().to_vec()).await;
                     drop(stdin);
                     stdin_completion
                         .await
@@ -64,64 +97,164 @@ impl Tool for ClaudeCode {
                     }
                     Ok::<_, String>(())
                 };
-                let ((), stdout, stderr, status) = futures::try_join!(
+                let ((), (), (), status) = futures::try_join!(
                     send,
-                    collect(stdout, 4 * 1024 * 1024),
-                    collect(stderr, 64 * 1024),
+                    read_stdout(stdout, &state, &publish),
+                    read_stderr(stderr, &diagnostics),
                     async {
                         completion
                             .await
                             .map_err(|error| format!("Claude Code process: {error:?}"))
                     }
                 )?;
-                native::report(&stdout, status.success, &stderr)
+                Ok::<_, String>(status.success)
             }
             .fuse();
-            let deadline =
-                monotonic_clock::wait_for(u64::from(self.timeout_seconds) * 1_000_000_000).fuse();
+            let deadline = async {
+                if let Some(seconds) = self.timeout_seconds {
+                    monotonic_clock::wait_for(u64::from(seconds) * 1_000_000_000).await;
+                } else {
+                    futures::future::pending::<()>().await;
+                }
+            }
+            .fuse();
             let cancelled = context.cancelled().fuse();
-            futures::pin_mut!(work, deadline, cancelled);
+            futures::pin_mut!(io, deadline, cancelled);
             futures::select! {
-                result = work => result,
-                _ = deadline => Err(format!("Claude Code timed out after {} seconds; edits and its persisted transcript may remain", self.timeout_seconds)),
-                _ = cancelled => Err("Claude Code cancelled; edits and its persisted transcript may remain".into()),
+                result = io => result.map_or_else(Ending::Failed, Ending::Exited),
+                _ = deadline => Ending::TimedOut(self.timeout_seconds.unwrap_or_default()),
+                _ = cancelled => Ending::Cancelled,
             }
         };
-        // Even successful CC exit may leave descendants. Settle the entire owned
-        // process resource before returning; dropping a handle is not our proof.
-        child
-            .cancel()
-            .await
-            .map_err(|error| format!("Claude Code cleanup failed: {error:?}"))?;
-        let report = result?;
-        let mut output =
-            tool::text(serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?);
-        output.is_error = report["is_error"].as_bool().unwrap_or(true);
-        // Native tools may have edited files even if CC failed. Retrying blindly
-        // can duplicate work; the caller should inspect and resume deliberately.
-        output.model_guidance = Some("Native CC may have changed files even on failure. Inspect the report and workspace before retrying; use resume for deliberate continuation.".into());
+        // Process exit and a host's cancelled tool row are not cleanup receipts.
+        // Settle the owned process resource before returning this callback result.
+        let cleanup = child.cancel().await;
+        let mut report = state.borrow().report(ending, diagnostics.borrow().text());
+        if let Err(error) = cleanup {
+            report.cleanup_failed(format!("its process may still be running ({error:?})"));
+        }
+        // A cancelled call cannot report; the host settles its row as interrupted.
+        publish(match report.outcome {
+            Outcome::Completed => SubagentRunStatus::Completed,
+            Outcome::Failed => SubagentRunStatus::Failed,
+            Outcome::TimedOut => SubagentRunStatus::Deadline,
+            Outcome::Interrupted => SubagentRunStatus::Interrupted,
+        });
+        let mut output = tool::text(report.text());
+        output.is_error = report.outcome != Outcome::Completed;
+        if output.is_error {
+            output.model_guidance = Some(
+                "Claude Code may have changed files before it stopped. Check them before you resume or retry."
+                    .into(),
+            );
+        }
         Ok(output)
     }
 }
 
-async fn collect(output: process::Output, limit: usize) -> Result<Vec<u8>, String> {
+fn report_run(
+    context: &CallContext,
+    request: &ClaudeCode,
+    state: &NativeStream,
+    started: u64,
+    status: SubagentRunStatus,
+) {
+    let elapsed_ms = monotonic_clock::now().saturating_sub(started) / 1_000_000;
+    // Presentation is best effort; lack of a renderer must not stop the task.
+    let _ = tool_updates::run(
+        context,
+        &SubagentRunPresentation {
+            attempt: None,
+            agent_id: state.session_id().unwrap_or_default().into(),
+            agent: "claude-code".into(),
+            model: Some(state.model(request)),
+            description: native_stream::description(request),
+            status,
+            continued: request.resume.is_some(),
+            background: false,
+            turns: 0,
+            timeout_ms: request
+                .timeout_seconds
+                .map(|seconds| u64::from(seconds) * 1_000),
+            remaining_ms: None,
+            phase: state.activity(),
+            tool_uses: state.tool_uses(),
+            tokens: 0,
+            context_percent: None,
+            compactions: 0,
+            elapsed_ms,
+        },
+    );
+}
+
+async fn read_stdout(
+    output: process::Output,
+    state: &RefCell<NativeStream>,
+    publish: &impl Fn(SubagentRunStatus),
+) -> Result<(), String> {
     let process::Output {
         mut data,
         completion,
     } = output;
-    let mut bytes = Vec::new();
     loop {
         let (status, chunk) = data.read(Vec::with_capacity(8192)).await;
-        if bytes.len() + chunk.len() > limit {
-            return Err(format!("Claude Code output exceeded {limit} bytes"));
+        let changed = state.borrow_mut().push(&chunk)?;
+        if changed {
+            publish(SubagentRunStatus::Running);
         }
-        bytes.extend(chunk);
         if matches!(status, StreamResult::Dropped) {
             break;
         }
     }
     completion
         .await
-        .map_err(|error| format!("Claude Code output: {error:?}"))?;
-    Ok(bytes)
+        .map_err(|error| format!("Claude Code stdout: {error:?}"))?;
+    state.borrow_mut().finish()
+}
+
+/// Drain stderr even when its retained tail is full: a report bound is not a
+/// reason to abort a capable worker. Omitted bytes are disclosed.
+#[derive(Default)]
+struct Diagnostics {
+    tail: Vec<u8>,
+    omitted: usize,
+}
+
+impl Diagnostics {
+    fn push(&mut self, chunk: &[u8]) {
+        const RETAINED_BYTES: usize = 4 * 1024;
+        self.tail.extend_from_slice(chunk);
+        let excess = self.tail.len().saturating_sub(RETAINED_BYTES);
+        self.tail.drain(..excess);
+        self.omitted += excess;
+    }
+
+    fn text(&self) -> String {
+        let text = String::from_utf8_lossy(&self.tail);
+        if self.omitted == 0 {
+            text.into_owned()
+        } else {
+            format!("[{} earlier stderr bytes omitted]\n{text}", self.omitted)
+        }
+    }
+}
+
+async fn read_stderr(
+    output: process::Output,
+    diagnostics: &RefCell<Diagnostics>,
+) -> Result<(), String> {
+    let process::Output {
+        mut data,
+        completion,
+    } = output;
+    loop {
+        let (status, chunk) = data.read(Vec::with_capacity(8192)).await;
+        diagnostics.borrow_mut().push(&chunk);
+        if matches!(status, StreamResult::Dropped) {
+            break;
+        }
+    }
+    completion
+        .await
+        .map_err(|error| format!("Claude Code stderr: {error:?}"))
 }
