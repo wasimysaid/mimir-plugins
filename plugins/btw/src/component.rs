@@ -215,7 +215,7 @@ impl Btw {
         };
         if initialize {
             let session = session.ok_or("Main session is unavailable.")?;
-            let configuration = session.status(context).await?.configuration;
+            let configuration = session.state(context).await?.configuration;
             let (Some(provider), Some(model)) = (configuration.provider, configuration.model)
             else {
                 return Err("Select a model in the main session first.".into());
