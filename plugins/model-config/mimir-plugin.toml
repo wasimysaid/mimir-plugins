@@ -1,0 +1,7 @@
+manifest_version = 1
+id = "dev.mimir.model-config"
+version = "0.1.0"
+artifact = "plugin.wasm"
+assets = ["LICENSE"]
+lifetime = "session"
+frontends = ["tui"]

@@ -4,8 +4,9 @@ Each directory has its own locked Cargo workspace, SDK dependency, manifest,
 license and build/install instructions. Build the production host first, then
 build and install packages without rebuilding it.
 
-Packages: [claude-code](claude-code/README.md), [Loop](loop/README.md) and
-[/btw](btw/README.md). The Unsloth Workbench plugins live in their own repository,
+Packages: [claude-code](claude-code/README.md), [Loop](loop/README.md),
+[/btw](btw/README.md) and [Model configuration](model-config/README.md).
+The Unsloth Workbench plugins live in their own repository,
 [unsloth-workbench](https://github.com/wasimysaid/unsloth-workbench).
 
 The [Rust SDK](https://github.com/wasimysaid/mimir/blob/main/crates/mimir-plugin-sdk/README.md)
