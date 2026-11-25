@@ -9,6 +9,8 @@ This optional headless Mimir plugin gives each Studio Coding conversation a fore
 | Run automatically (`off`) | Execute without asking. Require the OS sandbox. |
 | Full access (`full`) | Execute without asking and outside the OS sandbox. |
 
+The terminal runs in Mimir Build mode. In Plan mode use the read-only project tools. Choosing Full access does not change the session from Plan to Build.
+
 The permission mode belongs to the live session activation. Closing and reopening that activation resets the mode to `auto`. A browser refresh attached to the same live session preserves it. The human command `/terminal-permissions` reads or sets the mode while the session is idle. The read-only `/terminal-permissions-status` also works during a run. Both display the effective mode as plain text.
 
 Install the plugin in the agent directory for a local, single-owner Studio. Headless Mimir sessions that share the directory also load it. Without Studio's trusted helper, the replacement refuses shell calls and omits its permission commands. The TUI, native file tools and other plugins keep their own policies.

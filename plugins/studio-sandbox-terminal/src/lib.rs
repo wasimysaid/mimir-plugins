@@ -9,7 +9,7 @@ use mimir_plugin_sdk::{
     has, json,
     raw::{
         agent_handlers, agent_interception, agent_types as ai, host_paths, human_commands, process,
-        tool_catalog,
+        session_control, tool_catalog,
     },
     tool, tool_updates,
     wit_bindgen::StreamResult,
@@ -21,7 +21,8 @@ const NAME: &str = "shell";
 const SET_MODE: &str = "terminal-permissions";
 const GET_MODE: &str = "terminal-permissions-status";
 const OUTPUT_LIMIT: usize = 32 * 1024;
-const SUMMARY: &str = "Run a foreground terminal command from the current Studio project.";
+const SUMMARY: &str =
+    "Run a foreground terminal command from the current Studio project in Build mode.";
 
 #[derive(Copy, Clone, Default, PartialEq, Eq, Debug)]
 enum Mode {
@@ -333,6 +334,23 @@ impl Commands for Terminal {
     }
 }
 
+async fn require_build_session(context: &CallContext) -> Result<(), String> {
+    let session = session_control::current(context)
+        .map_err(|e| format!("Could not resolve the Studio terminal session: {e:?}"))?
+        .ok_or("The Studio terminal requires a live Build session.")?;
+    let state = session
+        .state(context)
+        .await
+        .map_err(|e| format!("Could not check the Studio terminal session mode: {e:?}"))?;
+    match state.configuration.mode {
+        session_control::Mode::Build => Ok(()),
+        session_control::Mode::Plan => Err(
+            "Use read-only project tools in Plan mode or switch to Build to run terminal commands."
+                .into(),
+        ),
+    }
+}
+
 impl ToolPreExecution for Terminal {
     async fn intercept_tool_pre_execution(
         &self,
@@ -351,6 +369,14 @@ impl ToolPreExecution for Terminal {
                 },
             ));
         };
+        if let Err(reason) = require_build_session(context).await {
+            return Ok(ai::ToolPreExecutionOutcome::Deny(
+                ai::ToolPreExecutionDecision {
+                    value: input,
+                    reason,
+                },
+            ));
+        }
         let request: Request = json::from_wire(input.input.clone())
             .map_err(|e| format!("Invalid Studio terminal command: {e}"))?;
         let mode = self.permissions.mode.get();
@@ -407,6 +433,7 @@ impl ToolExecution for Terminal {
             .permissions
             .take(&input.tool_call_id, &request.command)
             .ok_or("The terminal command or its permissions changed. Submit it again.")?;
+        require_build_session(context).await?;
         Ok(runner
             .invoke(context, &request, mode, Action::Run)
             .await?
