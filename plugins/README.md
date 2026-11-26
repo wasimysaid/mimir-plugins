@@ -5,7 +5,7 @@ license and build/install instructions. Build the production host first, then
 build and install packages without rebuilding it.
 
 Packages: [claude-code](claude-code/README.md), [Loop](loop/README.md),
-[/btw](btw/README.md) and [Model configuration](model-config/README.md).
+[/btw](btw/README.md), [Model configuration](model-config/README.md), and [Git workspaces](git-workspace/README.md).
 The Unsloth Workbench plugins live in their own repository,
 [unsloth-workbench](https://github.com/wasimysaid/unsloth-workbench).
 

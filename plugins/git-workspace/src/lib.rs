@@ -1,0 +1,107 @@
+#[cfg(any(target_os = "wasi", test))]
+mod diff;
+#[cfg(any(target_os = "wasi", test))]
+mod workspace;
+
+#[cfg(target_os = "wasi")]
+mod component;
+
+#[cfg(target_os = "wasi")]
+use component::Git;
+
+#[cfg(any(target_os = "wasi", test))]
+pub(crate) struct GitOutput {
+    pub code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub truncated: bool,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Default)]
+struct Git<'a>(std::marker::PhantomData<&'a ()>);
+
+#[cfg(test)]
+impl Git<'_> {
+    async fn run(self, cwd: &str, args: &[&str], limit: usize) -> Result<GitOutput, String> {
+        let out = std::process::Command::new("git")
+            .args(GIT_OPTIONS)
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .map_err(|error| error.to_string())?;
+        let truncated = out.stdout.len() > limit || out.stderr.len() > limit;
+        Ok(GitOutput {
+            code: out.status.code().unwrap_or(-1),
+            stdout: out.stdout.into_iter().take(limit).collect(),
+            stderr: out.stderr.into_iter().take(limit).collect(),
+            truncated,
+        })
+    }
+}
+
+#[cfg(any(target_os = "wasi", test))]
+const GIT_OPTIONS: &[&str] = &[
+    "--no-pager",
+    "--literal-pathspecs",
+    "-c",
+    "core.quotepath=false",
+    "-c",
+    "color.ui=false",
+];
+
+#[cfg(any(target_os = "wasi", test))]
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum Request {
+    Workspace(workspace::Request),
+    Review(diff::Request),
+}
+
+#[cfg(any(target_os = "wasi", test))]
+async fn command(git: Git<'_>, cwd: &str, tail: &str) -> Result<String, String> {
+    let request = if tail.trim().is_empty() {
+        r#"{"op":"inspect"}"#
+    } else {
+        tail
+    };
+    if request.len() > 16 * 1024 {
+        return Err("Git workspace request exceeds 16 KiB".into());
+    }
+    let request =
+        serde_json::from_str(request).map_err(|e| format!("Invalid git-workspace request: {e}"))?;
+    let response = match request {
+        Request::Workspace(request) => workspace::dispatch(git, cwd, request).await?,
+        Request::Review(request) => diff::dispatch(git, cwd, request).await?,
+    }
+    .to_string();
+    if response.len() > 16 * 1024 {
+        return Err("Git workspace response exceeds 16 KiB".into());
+    }
+    Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_uses_the_invoking_checkout() {
+        let repo = tempfile::tempdir().unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .arg("init")
+                .arg("--quiet")
+                .arg(repo.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let cwd = repo.path().to_str().unwrap();
+        let invoke = |tail| futures::executor::block_on(command(Git::default(), cwd, tail));
+        let info: serde_json::Value = serde_json::from_str(&invoke("").unwrap()).unwrap();
+        assert_eq!(info["checkout"], cwd);
+        assert!(invoke(r#"{"op":"inspect","cwd":"/elsewhere"}"#).is_err());
+        assert!(invoke(&"x".repeat(16385)).is_err());
+    }
+}
