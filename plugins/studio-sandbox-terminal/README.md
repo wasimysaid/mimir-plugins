@@ -1,0 +1,32 @@
+# Studio sandbox terminal
+
+This optional headless Mimir plugin gives each Studio Coding conversation a foreground `shell` tool in its checkout. Studio owns its terminal policy and launches its commands. Mimir owns the approval question, streams stdout and stderr, and cancels the process on Stop.
+
+| Studio permission | Terminal behavior |
+| --- | --- |
+| Ask for approval (`ask`) | Ask for each command, then execute inside the OS sandbox. |
+| Approve for me (`auto`, default) | Ask when Studio classifies the command as risky. Execute inside the OS sandbox. |
+| Run automatically (`off`) | Execute without asking. Require the OS sandbox. |
+| Full access (`full`) | Execute without asking and outside the OS sandbox. |
+
+The terminal runs in Mimir Build mode. In Plan mode use the read-only project tools. Choosing Full access does not change the session from Plan to Build.
+
+The permission mode belongs to the live session activation. Closing and reopening that activation resets the mode to `auto`. A browser refresh attached to the same live session preserves it. The human command `/terminal-permissions` reads or sets the mode while the session is idle. The read-only `/terminal-permissions-status` also works during a run. Both display the effective mode as plain text.
+
+Install the plugin in the agent directory for a local, single-owner Studio. Headless Mimir sessions that share the directory also load it. Without Studio's trusted helper, the replacement refuses shell calls and omits its permission commands. The TUI, native file tools and other plugins keep their own policies.
+
+Studio supplies the absolute helper filename in `UNSLOTH_CODING_SANDBOX_RUNNER` and the interpreter in `UNSLOTH_CODING_SANDBOX_PYTHON`. The plugin invokes `python -I HELPER MODE check|run` with the command on stdin as JSON. An `auto check` returns exit code 0 to run, 10 to ask, or another code to deny. A check produces no tool output. Each execution runs in the conversation checkout for up to 120 seconds and retains up to 32 KiB per output stream.
+
+## Build and install
+
+Use the [packaged SDK setup](../../README.md#packaged-sdk-setup) for SDK 0.16.0, then run these commands from the repository root. Set `MIMIR_CODING_AGENT_DIR` to Studio's agent directory before installing.
+
+```sh
+cargo build --locked --target wasm32-wasip2 --release --manifest-path plugins/studio-sandbox-terminal/Cargo.toml
+mkdir -p target/studio-sandbox-terminal-package
+cp plugins/studio-sandbox-terminal/mimir-plugin.toml target/studio-sandbox-terminal-package/
+cp plugins/studio-sandbox-terminal/target/wasm32-wasip2/release/mimir_studio_sandbox_terminal.wasm target/studio-sandbox-terminal-package/plugin.wasm
+mimir plugin install target/studio-sandbox-terminal-package
+```
+
+Reopen the Coding conversation to attach its new tool catalog.
