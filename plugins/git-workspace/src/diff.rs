@@ -3,12 +3,10 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::fmt::Write;
 
 // Studio's command reply is a 16 KiB JSON document. Reserve room for metadata.
 const PAGE_BYTES: usize = 12 * 1024;
 const INDEX_BYTES: usize = 512 * 1024;
-const MAX_COMMENTS: usize = 12;
 const UNTRACKED_COUNT_LIMIT: usize = 200;
 
 #[derive(Clone, Copy, Deserialize)]
@@ -33,24 +31,6 @@ pub enum Request {
         #[serde(default)]
         untracked: bool,
     },
-    Feedback {
-        comparison: Comparison,
-        comments: Vec<Comment>,
-    },
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Comment {
-    path: String,
-    old_path: Option<String>,
-    #[serde(default)]
-    untracked: bool,
-    revision: String,
-    start_line: usize,
-    end_line: usize,
-    excerpt: String,
-    comment: String,
 }
 
 #[derive(Serialize, Debug, PartialEq)]
@@ -76,9 +56,7 @@ enum Patch {
 
 pub async fn dispatch(git: Git<'_>, cwd: &str, request: Request) -> Result<Value, String> {
     let comparison = match &request {
-        Request::Changes { comparison, .. }
-        | Request::Patch { comparison, .. }
-        | Request::Feedback { comparison, .. } => comparison,
+        Request::Changes { comparison, .. } | Request::Patch { comparison, .. } => comparison,
     };
     let workspace = workspace::inspect(git, cwd).await?;
     let root = &workspace.checkout;
@@ -114,7 +92,6 @@ pub async fn dispatch(git: Git<'_>, cwd: &str, request: Request) -> Result<Value
             result["base"] = json!(base);
             Ok(result)
         }
-        Request::Feedback { comments, .. } => feedback(git, root, &base, &comments).await,
     }
 }
 
@@ -451,84 +428,6 @@ async fn patch(
         revision: format!("{:x}", hash.finalize()),
         text: text.to_owned(),
     })
-}
-
-async fn feedback(
-    git: Git<'_>,
-    root: &str,
-    base: &str,
-    comments: &[Comment],
-) -> Result<Value, String> {
-    if comments.is_empty() || comments.len() > MAX_COMMENTS {
-        return Err("Select 1 to 12 diff comments.".into());
-    }
-    let mut text = String::from(
-        "Please address these review comments. Line numbers refer to the quoted unified patch.\n",
-    );
-    let mut stale_count = 0;
-    let mut patches = std::collections::HashMap::new();
-    for note in comments {
-        if note.comment.trim().is_empty()
-            || note.revision.len() != 64
-            || !note.revision.bytes().all(|b| b.is_ascii_hexdigit())
-            || note.start_line == 0
-            || note.end_line < note.start_line
-            || note.excerpt.is_empty()
-            || note.end_line - note.start_line != note.excerpt.split('\n').count() - 1
-        {
-            return Err("Invalid review comment or line range.".into());
-        }
-        let key = (note.path.as_str(), note.old_path.as_deref(), note.untracked);
-        let current = match patches.entry(key) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(patch(git, root, base, key.0, key.1, key.2).await?)
-            }
-        };
-        let fresh = match current {
-            Patch::Text { revision, text } if *revision == note.revision => {
-                let lines: Vec<_> = text.split('\n').collect();
-                let selected = lines
-                    .get(note.start_line - 1..note.end_line)
-                    .ok_or("Selection is outside the patch.")?;
-                if selected.join("\n") != note.excerpt
-                    || !lines[..note.start_line]
-                        .iter()
-                        .any(|l| l.starts_with("@@ "))
-                    || !selected
-                        .iter()
-                        .all(|l| matches!(l.as_bytes().first(), Some(b' ' | b'+' | b'-')))
-                {
-                    return Err("Select content lines from the displayed hunk.".into());
-                }
-                true
-            }
-            _ => false,
-        };
-        let state = if fresh {
-            ""
-        } else {
-            stale_count += 1;
-            " (changed since review)"
-        };
-        write!(
-            text,
-            "\n{} [patch lines {}-{}, revision {}]{}\n{}\nComment: {}\n",
-            note.path,
-            note.start_line,
-            note.end_line,
-            note.revision,
-            state,
-            note.excerpt,
-            note.comment
-        )
-        .unwrap();
-    }
-    let result = json!({"text": text,"stale_count":stale_count});
-    if result.to_string().len() > PAGE_BYTES {
-        return Err("Shorten the review excerpts or comments.".into());
-    }
-    Ok(result)
 }
 
 #[cfg(test)]

@@ -20,32 +20,11 @@ Send the following command tails to the new conversation. The return value is JS
 | `{"op":"changes","comparison":"task"}` | Changed paths with status, rename source when available, added and deleted line counts, comparison base, totals for the whole listing, and next page offset. Pass `offset` to read the next page. |
 | `{"op":"patch","comparison":"task","path":"src/parser.rs"}` | A unified patch with its revision, or a `binary`, `too_large`, `unchanged` or `refresh_required` result. Include the row's `old_path` for a rename and `untracked: true` for an untracked file. |
 
-The uncommitted comparison shows the working tree against HEAD, plus untracked files. Staged and unstaged edits that cancel each other produce no net patch. For a row with status `untracked`, pass `untracked: true` to patch and feedback. This identifies the correct row when deleting a tracked file from the index and leaving an untracked replacement at the same path.
+The uncommitted comparison shows the working tree against HEAD, plus untracked files. Staged and unstaged edits that cancel each other produce no net patch. For a row with status `untracked`, pass `untracked: true` to patch. This identifies the correct row when deleting a tracked file from the index and leaving an untracked replacement at the same path.
 
 Line counts follow `git diff --numstat`. A binary file has null counts and adds nothing to the totals. When more than 200 untracked files are listed, their counts and both totals are null.
 
 File lists and patches reflect Git state at the time of each request. Fetch patches when the user opens a file. The page offset refers to the current listing. Refresh the list when the checkout changes.
-
-## Send review feedback
-
-For each note, keep the patch revision, the two inclusive one-based line numbers in the unified patch, and the selected text exactly as displayed, including diff prefixes. Include the same rename and untracked fields used to fetch the patch. Pass the notes to the plugin in one command.
-
-```json
-{
-  "op": "feedback",
-  "comparison": "task",
-  "comments": [{
-    "path": "src/parser.rs",
-    "revision": "<revision from patch>",
-    "start_line": 7,
-    "end_line": 7,
-    "excerpt": "+    parse(input)",
-    "comment": "Keep the existing empty-input fallback here."
-  }]
-}
-```
-
-The result contains a `text` draft and `stale_count`. If the patch changed, the draft preserves the original excerpt and marks it as changed since review. Studio can let the user edit the draft and submit it through its regular prompt action. Requests and serialized results fit the Studio command transport's 16 KiB limit. Split larger reviews into smaller requests.
 
 ## Commit, publish and remove
 
@@ -79,4 +58,4 @@ mimir plugin install plugins/git-workspace
 
 Create worktrees through a session in the source repository. Use the returned checkout when opening a new conversation through Session Control. Persist the conversation ID through the existing history flow. Reopen that conversation after a restart. Closing a tab, reloading the plugin, or retiring a session leaves the Git worktree, branch and base ref available for later use.
 
-Git owns checkout identity and the comparison base. The plugin reads those facts on demand. Mimir owns conversation identity, execution, command admission and cancellation. A frontend owns the selection, the draft comments and when to submit them. Command results carry data and a review draft. Only explicit prompt submission starts a model turn.
+Git owns checkout identity and the comparison base. The plugin reads those facts on demand. Mimir owns conversation identity, execution, command admission and cancellation. A frontend owns what to show and when to act. Command results carry data. Only explicit prompt submission starts a model turn.

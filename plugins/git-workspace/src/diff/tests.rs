@@ -76,38 +76,6 @@ fn lists_renames_deletions_and_untracked_files() {
 }
 
 #[test]
-fn anchors_keep_the_reviewed_quote_after_an_editor_changes_it() {
-    let dir = repo();
-    let path = "example";
-    fs::write(dir.path().join(path), "original\n").unwrap();
-    run(dir.path(), &["add", "."]);
-    run(dir.path(), &["commit", "-qm", "base"]);
-    fs::write(dir.path().join(path), "last reviewed\n").unwrap();
-    let patch = request(
-        &dir,
-        json!({"op":"patch","comparison":"uncommitted","path":path}),
-    );
-    let line = patch["text"]
-        .as_str()
-        .unwrap()
-        .lines()
-        .position(|l| l == "+last reviewed")
-        .unwrap()
-        + 1;
-    let note = json!({"op":"feedback","comparison":"uncommitted","comments":[{
-        "path":path,"revision":patch["revision"],"start_line":line,"end_line":line,
-        "excerpt":"+last reviewed","comment":"Please revise this line."
-    }]});
-    let current = request(&dir, note.clone());
-    assert_eq!(current["stale_count"], 0);
-    fs::write(dir.path().join(path), "external change\n").unwrap();
-    let stale = request(&dir, note);
-    assert_eq!(stale["stale_count"], 1);
-    assert!(stale["text"].as_str().unwrap().contains("+last reviewed"));
-    assert!(!stale["text"].as_str().unwrap().contains("external change"));
-}
-
-#[test]
 fn binary_and_oversized_files_keep_their_rows_and_return_explicit_status() {
     let dir = repo();
     fs::write(dir.path().join("bin"), [0, 255, 0]).unwrap();
