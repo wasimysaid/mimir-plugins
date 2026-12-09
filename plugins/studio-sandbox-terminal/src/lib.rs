@@ -65,6 +65,7 @@ struct Request {
 struct Change {
     terminal: Option<Mode>,
     edits: Option<Edits>,
+    allow_edits_until_goal_ends: Option<bool>,
 }
 
 struct Runner {
@@ -218,6 +219,8 @@ async fn output(
 struct Permissions {
     mode: Cell<Mode>,
     edits: Cell<Edits>,
+    /// The goal whose end revokes the user's "allow edits until the goal ends".
+    edit_grant: RefCell<Option<String>>,
     admissions: RefCell<VecDeque<(String, String, Mode)>>,
 }
 
@@ -244,19 +247,35 @@ impl Permissions {
         (admitted == command && self.mode.get() == mode).then_some(mode)
     }
 
-    fn review_edit(&self, input: ai::ToolPreExecution) -> ai::ToolPreExecutionOutcome {
-        match self.edits.get() {
-            Edits::Allow => ai::ToolPreExecutionOutcome::Continue(input),
-            Edits::Ask => ai::ToolPreExecutionOutcome::Ask(ai::ToolPreExecutionDecision {
-                value: input,
-                reason: EDIT_REASON.into(),
-            }),
+    fn select_edits(&self, edits: Edits) {
+        self.edits.set(edits);
+        self.edit_grant.replace(None);
+    }
+
+    fn expire_edit_grant(&self, active_goal: Option<&str>) {
+        let mut grant = self.edit_grant.borrow_mut();
+        if grant.as_deref() != active_goal {
+            *grant = None;
         }
     }
 
+    fn review_edit(&self, input: ai::ToolPreExecution) -> ai::ToolPreExecutionOutcome {
+        if self.edits.get() == Edits::Allow || self.edit_grant.borrow().is_some() {
+            return ai::ToolPreExecutionOutcome::Continue(input);
+        }
+        ai::ToolPreExecutionOutcome::Ask(ai::ToolPreExecutionDecision {
+            value: input,
+            reason: EDIT_REASON.into(),
+        })
+    }
+
     fn display(&self) -> String {
-        serde_json::json!({"terminal": self.mode.get().label(), "edits": self.edits.get()})
-            .to_string()
+        serde_json::json!({
+            "terminal": self.mode.get().label(),
+            "edits": self.edits.get(),
+            "allow_edits_until_goal_ends": self.edit_grant.borrow().is_some(),
+        })
+        .to_string()
     }
 }
 
@@ -310,9 +329,7 @@ impl Plugin for Terminal {
                 Some(human_commands::add(&human_commands::Descriptor {
                     name: PERMISSIONS.into(),
                     description: "Show or choose this conversation's Studio permissions".into(),
-                    argument: human_commands::Argument::Optional(
-                        r#"{"terminal":"ask|auto|off|full","edits":"ask|allow"}"#.into(),
-                    ),
+                    argument: human_commands::Argument::Optional("JSON permissions change".into()),
                     availability: human_commands::Availability::Any,
                     aliases: Vec::new(),
                     order: 0,
@@ -329,34 +346,73 @@ impl Plugin for Terminal {
     }
 }
 
+impl Terminal {
+    async fn refresh_edit_grant(&self, context: &CallContext) -> Result<(), String> {
+        if self.permissions.edit_grant.borrow().is_some() {
+            let goal = active_goal(context).await?;
+            self.permissions.expire_edit_grant(goal.as_deref());
+        }
+        Ok(())
+    }
+}
+
 impl Commands for Terminal {
     async fn command(
         &self,
-        _: &CallContext,
+        context: &CallContext,
         request: CommandRequest,
     ) -> Result<CommandOutcome, String> {
         if !request.tail.trim().is_empty() {
             let change: Change = serde_json::from_str(&request.tail)
                 .map_err(|e| format!("Invalid permissions change: {e}"))?;
+            let goal = match change.allow_edits_until_goal_ends {
+                Some(true) => Some(active_goal(context).await?.ok_or(
+                    "Edits can be allowed until the goal ends only while a goal is active.",
+                )?),
+                _ => None,
+            };
             if let Some(mode) = change.terminal {
                 self.permissions.select(mode);
             }
             if let Some(edits) = change.edits {
-                self.permissions.edits.set(edits);
+                self.permissions.select_edits(edits);
+            }
+            if change.allow_edits_until_goal_ends.is_some() {
+                self.permissions.edit_grant.replace(goal);
             }
         }
+        self.refresh_edit_grant(context).await?;
         Ok(CommandOutcome::Display(self.permissions.display()))
     }
 }
 
-async fn require_build_session(context: &CallContext) -> Result<(), String> {
-    let session = session_control::current(context)
-        .map_err(|e| format!("Could not resolve the Studio terminal session: {e:?}"))?
-        .ok_or("The Studio terminal requires a live Build session.")?;
-    let state = session
+async fn session_state(
+    context: &CallContext,
+) -> Result<Option<session_control::ViewState>, String> {
+    let Some(session) = session_control::current(context)
+        .map_err(|e| format!("Could not resolve the Studio session: {e:?}"))?
+    else {
+        return Ok(None);
+    };
+    session
         .state(context)
         .await
-        .map_err(|e| format!("Could not check the Studio terminal session mode: {e:?}"))?;
+        .map(Some)
+        .map_err(|e| format!("Could not read the Studio session: {e:?}"))
+}
+
+async fn active_goal(context: &CallContext) -> Result<Option<String>, String> {
+    Ok(session_state(context)
+        .await?
+        .and_then(|state| state.goal)
+        .filter(|goal| goal.phase == session_control::GoalPhase::Active)
+        .map(|goal| goal.id))
+}
+
+async fn require_build_session(context: &CallContext) -> Result<(), String> {
+    let state = session_state(context)
+        .await?
+        .ok_or("The Studio terminal requires a live Build session.")?;
     match state.configuration.mode {
         session_control::Mode::Build => Ok(()),
         session_control::Mode::Plan => Err(
@@ -374,6 +430,7 @@ impl ToolPreExecution for Terminal {
         input: ai::ToolPreExecution,
     ) -> Result<ai::ToolPreExecutionOutcome, String> {
         if EDIT_TOOLS.contains(&input.tool_name.as_str()) {
+            self.refresh_edit_grant(context).await?;
             return Ok(self.permissions.review_edit(input));
         }
         if input.tool_name != NAME {
@@ -519,7 +576,37 @@ mod tests {
         }
         assert_eq!(
             permissions.display(),
-            r#"{"edits":"ask","terminal":"auto"}"#
+            r#"{"allow_edits_until_goal_ends":false,"edits":"ask","terminal":"auto"}"#
+        );
+    }
+
+    #[test]
+    fn an_edit_grant_lasts_until_its_goal_is_no_longer_active() {
+        let permissions = Permissions::default();
+        permissions.select_edits(Edits::Ask);
+        permissions.edit_grant.replace(Some("goal-1".into()));
+        permissions.expire_edit_grant(Some("goal-1"));
+        assert!(matches!(
+            permissions.review_edit(edit("edit_file")),
+            ai::ToolPreExecutionOutcome::Continue(_)
+        ));
+        permissions.expire_edit_grant(None);
+        assert!(matches!(
+            permissions.review_edit(edit("write_file")),
+            ai::ToolPreExecutionOutcome::Ask(_)
+        ));
+
+        permissions.edit_grant.replace(Some("goal-1".into()));
+        permissions.expire_edit_grant(Some("goal-2"));
+        assert!(
+            permissions.edit_grant.borrow().is_none(),
+            "a new goal does not inherit the grant"
+        );
+        permissions.edit_grant.replace(Some("goal-2".into()));
+        permissions.select_edits(Edits::Ask);
+        assert!(
+            permissions.edit_grant.borrow().is_none(),
+            "choosing a setting ends the grant"
         );
     }
 
