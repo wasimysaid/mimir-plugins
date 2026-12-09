@@ -92,7 +92,7 @@ async fn status(git: Git<'_>, cwd: &str) -> Result<Status, Failure> {
                 "--porcelain=v2",
                 "--branch",
                 "-z",
-                "--untracked-files=all",
+                "--untracked-files=normal",
             ],
             512 * 1024,
         )

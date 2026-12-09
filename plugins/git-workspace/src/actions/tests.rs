@@ -190,6 +190,23 @@ fn push_publishes_the_branch_and_never_forces() {
 }
 
 #[test]
+fn a_large_untracked_tree_still_allows_a_commit() {
+    let dir = repo();
+    let path = dir.path();
+    let build = path.join("build");
+    fs::create_dir(&build).unwrap();
+    let name = "x".repeat(200);
+    for index in 0..3000 {
+        fs::write(build.join(format!("{name}{index}")), "").unwrap();
+    }
+    assert_eq!(act(path, json!({"op":"capabilities"}))["commit"], true);
+    assert_eq!(
+        act(path, json!({"op":"commit","title":"Add the build"}))["ok"],
+        true
+    );
+}
+
+#[test]
 fn pull_requests_need_a_github_cli_remote() {
     for (url, repository) in [
         (
