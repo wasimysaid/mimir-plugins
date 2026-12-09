@@ -1,6 +1,6 @@
 # Studio sandbox terminal
 
-This optional headless Mimir plugin gives each Studio Coding conversation a foreground `shell` tool in its checkout. Studio owns its terminal policy and launches its commands. Mimir owns the approval question, streams stdout and stderr, and cancels the process on Stop.
+This optional headless Mimir plugin gives each Studio Coding conversation a foreground `shell` tool in its checkout and can ask before native file edits. Studio owns its terminal policy and launches its commands. Mimir owns the approval question, streams stdout and stderr, and cancels the process on Stop.
 
 | Studio permission | Terminal behavior |
 | --- | --- |
@@ -11,9 +11,11 @@ This optional headless Mimir plugin gives each Studio Coding conversation a fore
 
 The terminal runs in Mimir Build mode. In Plan mode use the read-only project tools. Choosing Full access does not change the session from Plan to Build.
 
-The permissions belong to the live session activation. Closing and reopening that activation resets the terminal mode to `auto`. A browser refresh attached to the same live session preserves it. The human command `/permissions` reads the permissions with an empty argument and changes them with a JSON argument such as `{"terminal":"ask"}`, including during a run. A change applies to the next tool call: a command admitted under the previous mode must be submitted again. The command displays the effective permissions as JSON, for example `{"terminal":"auto"}`.
+With Ask before edits (`"edits":"ask"`), every `edit_file` and `write_file` call waits for the user's approval. The approval details carry the tool's input, so a frontend can show the edit as a diff. If the user denies it, the model's tool result reads "Tool execution was not approved: Ask before edits is on, so the user decides on each file edit." The default, `"edits":"allow"`, passes every edit through unchanged.
 
-Install the plugin in the agent directory for a local, single-owner Studio. Headless Mimir sessions that share the directory also load it. Without Studio's trusted helper, the replacement refuses shell calls and omits its permissions command. The TUI, native file tools and other plugins keep their own policies.
+The permissions belong to the live session activation. Closing and reopening that activation resets the terminal mode to `auto` and edits to `allow`. A browser refresh attached to the same live session preserves them. The human command `/permissions` reads the permissions with an empty argument and changes them with a JSON argument such as `{"terminal":"ask"}` or `{"edits":"ask"}`, including during a run. A change applies to the next tool call: a command admitted under the previous mode must be submitted again. The command displays the effective permissions as JSON, for example `{"edits":"allow","terminal":"auto"}`.
+
+Install the plugin in the agent directory for a local, single-owner Studio. Headless Mimir sessions that share the directory also load it. Without Studio's trusted helper, the replacement refuses shell calls and omits its permissions command. The TUI and other plugins keep their own policies.
 
 Studio supplies the absolute helper filename in `UNSLOTH_CODING_SANDBOX_RUNNER` and the interpreter in `UNSLOTH_CODING_SANDBOX_PYTHON`. The plugin invokes `python -I HELPER MODE check|run` with the command on stdin as JSON. An `auto check` returns exit code 0 to run, 10 to ask, or another code to deny. A check produces no tool output. Each execution runs in the conversation checkout for up to 120 seconds and retains up to 32 KiB per output stream.
 

@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 
 const NAME: &str = "shell";
 const PERMISSIONS: &str = "permissions";
+const EDIT_TOOLS: [&str; 2] = ["edit_file", "write_file"];
+const EDIT_REASON: &str = "Ask before edits is on, so the user decides on each file edit.";
 const OUTPUT_LIMIT: usize = 32 * 1024;
 const SUMMARY: &str =
     "Run a foreground terminal command from the current Studio project in Build mode.";
@@ -44,6 +46,14 @@ impl Mode {
     }
 }
 
+#[derive(Copy, Clone, Default, PartialEq, Eq, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Edits {
+    Ask,
+    #[default]
+    Allow,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -54,6 +64,7 @@ struct Request {
 #[serde(deny_unknown_fields)]
 struct Change {
     terminal: Option<Mode>,
+    edits: Option<Edits>,
 }
 
 struct Runner {
@@ -206,6 +217,7 @@ async fn output(
 #[derive(Default)]
 struct Permissions {
     mode: Cell<Mode>,
+    edits: Cell<Edits>,
     admissions: RefCell<VecDeque<(String, String, Mode)>>,
 }
 
@@ -230,6 +242,21 @@ impl Permissions {
         let index = admissions.iter().position(|(call, _, _)| call == id)?;
         let (_, admitted, mode) = admissions.remove(index)?;
         (admitted == command && self.mode.get() == mode).then_some(mode)
+    }
+
+    fn review_edit(&self, input: ai::ToolPreExecution) -> ai::ToolPreExecutionOutcome {
+        match self.edits.get() {
+            Edits::Allow => ai::ToolPreExecutionOutcome::Continue(input),
+            Edits::Ask => ai::ToolPreExecutionOutcome::Ask(ai::ToolPreExecutionDecision {
+                value: input,
+                reason: EDIT_REASON.into(),
+            }),
+        }
+    }
+
+    fn display(&self) -> String {
+        serde_json::json!({"terminal": self.mode.get().label(), "edits": self.edits.get()})
+            .to_string()
     }
 }
 
@@ -284,7 +311,7 @@ impl Plugin for Terminal {
                     name: PERMISSIONS.into(),
                     description: "Show or choose this conversation's Studio permissions".into(),
                     argument: human_commands::Argument::Optional(
-                        r#"{"terminal":"ask|auto|off|full"}"#.into(),
+                        r#"{"terminal":"ask|auto|off|full","edits":"ask|allow"}"#.into(),
                     ),
                     availability: human_commands::Availability::Any,
                     aliases: Vec::new(),
@@ -314,10 +341,11 @@ impl Commands for Terminal {
             if let Some(mode) = change.terminal {
                 self.permissions.select(mode);
             }
+            if let Some(edits) = change.edits {
+                self.permissions.edits.set(edits);
+            }
         }
-        Ok(CommandOutcome::Display(
-            serde_json::json!({"terminal": self.permissions.mode.get().label()}).to_string(),
-        ))
+        Ok(CommandOutcome::Display(self.permissions.display()))
     }
 }
 
@@ -345,6 +373,9 @@ impl ToolPreExecution for Terminal {
         _: &str,
         input: ai::ToolPreExecution,
     ) -> Result<ai::ToolPreExecutionOutcome, String> {
+        if EDIT_TOOLS.contains(&input.tool_name.as_str()) {
+            return Ok(self.permissions.review_edit(input));
+        }
         if input.tool_name != NAME {
             return Ok(ai::ToolPreExecutionOutcome::Continue(input));
         }
@@ -446,6 +477,50 @@ mod tests {
         assert_eq!(second.take("2", "pwd"), None);
         assert_eq!(first.take("2", "pwd"), Some(Mode::Full));
         assert_eq!(first.take("2", "pwd"), None);
+    }
+
+    fn edit(tool_name: &str) -> ai::ToolPreExecution {
+        ai::ToolPreExecution {
+            tool_call_id: "call".into(),
+            tool_name: tool_name.into(),
+            input: json::encode(
+                serde_json::json!({"path":"src/download.py","old_string":"a","new_string":"b"}),
+            ),
+            context: vec!["kept".into()],
+            turn: 3,
+            message_count: 9,
+        }
+    }
+
+    fn wire(value: &ai::ToolPreExecution) -> serde_json::Value {
+        serde_json::to_value(value).unwrap()
+    }
+
+    #[test]
+    fn edits_pass_through_untouched_unless_ask_before_edits_is_on() {
+        let permissions = Permissions::default();
+        for tool in EDIT_TOOLS {
+            match permissions.review_edit(edit(tool)) {
+                ai::ToolPreExecutionOutcome::Continue(value) => {
+                    assert_eq!(wire(&value), wire(&edit(tool)));
+                }
+                _ => panic!("{tool} was intercepted with edits allowed"),
+            }
+        }
+        permissions.edits.set(Edits::Ask);
+        for tool in EDIT_TOOLS {
+            match permissions.review_edit(edit(tool)) {
+                ai::ToolPreExecutionOutcome::Ask(decision) => {
+                    assert_eq!(wire(&decision.value), wire(&edit(tool)));
+                    assert_eq!(decision.reason, EDIT_REASON);
+                }
+                _ => panic!("{tool} was not held for approval"),
+            }
+        }
+        assert_eq!(
+            permissions.display(),
+            r#"{"edits":"ask","terminal":"auto"}"#
+        );
     }
 
     #[test]
