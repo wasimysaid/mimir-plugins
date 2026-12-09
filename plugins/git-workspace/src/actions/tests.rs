@@ -207,6 +207,89 @@ fn a_large_untracked_tree_still_allows_a_commit() {
 }
 
 #[test]
+fn conflicts_and_operations_in_progress_say_what_blocks_a_commit() {
+    let unborn = TempDir::new().unwrap();
+    git(unborn.path(), &["init", "-q"]);
+    let early = act(unborn.path(), json!({"op":"amend","title":"Too early"}));
+    assert_eq!(early["message"], "There is no commit to amend yet.");
+
+    let dir = repo();
+    let path = dir.path();
+    git(path, &["checkout", "-qb", "side"]);
+    fs::write(path.join("tracked"), "side\n").unwrap();
+    git(path, &["commit", "-qam", "side"]);
+    git(path, &["checkout", "-q", "main"]);
+    fs::write(path.join("tracked"), "main\n").unwrap();
+    git(path, &["commit", "-qam", "main"]);
+
+    assert!(
+        !Command::new("git")
+            .current_dir(path)
+            .args(["merge", "-q", "side"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(
+        act(path, json!({"op":"capabilities"})),
+        json!({"ok":true,"commit":false,"amend":false,"push":false,"pull_request":false})
+    );
+    assert_eq!(
+        act(path, json!({"op":"commit","title":"Merge"}))["code"],
+        "conflicts"
+    );
+    git(path, &["merge", "--abort"]);
+
+    fs::write(path.join("other"), "other\n").unwrap();
+    git(path, &["add", "other"]);
+    git(path, &["commit", "-qm", "other"]);
+    git(path, &["checkout", "-q", "side"]);
+    git(
+        path,
+        &[
+            "merge",
+            "-q",
+            "--no-commit",
+            "--no-ff",
+            "main",
+            "-X",
+            "ours",
+        ],
+    );
+    assert_eq!(act(path, json!({"op":"capabilities"}))["amend"], false);
+    let refused = act(path, json!({"op":"amend","title":"Amend the merge"}));
+    assert_eq!(refused["code"], "not_amendable");
+    assert!(
+        refused["message"].as_str().unwrap().contains("merge"),
+        "{refused}"
+    );
+    assert_eq!(
+        act(path, json!({"op":"commit","title":"Merge main"}))["ok"],
+        true,
+        "a commit concludes the merge"
+    );
+
+    git(path, &["checkout", "-q", "main"]);
+    fs::write(path.join("tracked"), "main again\n").unwrap();
+    git(path, &["commit", "-qam", "main again"]);
+    assert!(
+        !Command::new("git")
+            .current_dir(path)
+            .args(["rebase", "-q", "side"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let rebasing = act(path, json!({"op":"commit","title":"Mid-rebase"}));
+    assert_eq!(rebasing["code"], "detached_head");
+    assert!(
+        rebasing["message"].as_str().unwrap().contains("rebase"),
+        "{rebasing}"
+    );
+}
+
+#[test]
 fn pull_requests_need_a_github_cli_remote() {
     for (url, repository) in [
         (
@@ -248,6 +331,35 @@ fn pull_requests_need_a_github_cli_remote() {
     assert_eq!(
         act(path, json!({"op":"pull_request","title":"Feature"}))["code"],
         "pull_request_unavailable"
+    );
+
+    git(
+        path,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/owner/repo.git",
+        ],
+    );
+    git(path, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    git(
+        path,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+    git(path, &["checkout", "-q", "main"]);
+    let on_base = act(path, json!({"op":"pull_request","title":"Main"}));
+    assert_eq!(on_base["code"], "pull_request_unavailable");
+    assert!(
+        on_base["message"]
+            .as_str()
+            .unwrap()
+            .contains("on the base branch `main`"),
+        "{on_base}"
     );
 }
 

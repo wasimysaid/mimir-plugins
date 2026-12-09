@@ -128,9 +128,32 @@ async fn status(git: Git<'_>, cwd: &str) -> Result<Status, Failure> {
     Ok(status)
 }
 
+/// Why the last commit cannot be amended now, if it cannot.
+async fn not_amendable(
+    git: Git<'_>,
+    cwd: &str,
+    status: &Status,
+    branch: &str,
+) -> Result<Option<&'static str>, Failure> {
+    if !status.has_commit {
+        return Ok(Some("There is no commit to amend yet."));
+    }
+    // Git refuses to amend while it is concluding one of these.
+    for head in ["MERGE_HEAD", "CHERRY_PICK_HEAD"] {
+        if workspace::rev(git, cwd, head).await?.is_some() {
+            return Ok(Some(
+                "A merge or cherry-pick is in progress. Commit it before amending.",
+            ));
+        }
+    }
+    Ok((!held_only_by(git, cwd, branch).await?).then_some(
+        "The last commit is shared with another branch, tag or remote. Amending it would need a force-push.",
+    ))
+}
+
 /// Amending rewrites the last commit, so only a commit that no other branch,
 /// tag, remote branch or workspace base contains can be amended without a force-push.
-async fn amendable(git: Git<'_>, cwd: &str, branch: &str) -> Result<bool, Failure> {
+async fn held_only_by(git: Git<'_>, cwd: &str, branch: &str) -> Result<bool, Failure> {
     let out = git
         .run(
             cwd,
@@ -148,7 +171,11 @@ async fn amendable(git: Git<'_>, cwd: &str, branch: &str) -> Result<bool, Failur
         )
         .await?;
     if out.code != 0 || out.truncated {
-        return Ok(false);
+        return Err(Failure::git(
+            "failed",
+            "Git could not list the branches that hold the last commit",
+            &out,
+        ));
     }
     let own = format!("refs/heads/{branch}");
     Ok(String::from_utf8_lossy(&out.stdout)
@@ -209,17 +236,20 @@ struct PullRequestTarget {
 
 /// A pull request needs a remote the GitHub CLI is signed in to, and a known
 /// base: the branch a workspace started from, else the remote's default branch.
+/// `Err` inside says why one cannot be opened.
 async fn pull_request_target(
     git: Git<'_>,
     cwd: &str,
     branch: &str,
-) -> Result<Option<PullRequestTarget>, Failure> {
+) -> Result<Result<PullRequestTarget, String>, Failure> {
     let Some(remote) = push_remote(git, cwd, branch).await? else {
-        return Ok(None);
+        return Ok(Err("This repository has no remote to push to.".into()));
     };
     let url = config(git, cwd, &format!("remote.{remote}.url")).await?;
     let Some(repository) = url.as_deref().and_then(gh_repository) else {
-        return Ok(None);
+        return Ok(Err(format!(
+            "The URL of the remote `{remote}` does not name a host, owner and repository the GitHub CLI can open a pull request in."
+        )));
     };
     let base = match workspace::inspect(git, cwd).await?.base_branch {
         Some(base) => Some(base),
@@ -241,16 +271,28 @@ async fn pull_request_target(
                 .map(String::from)
         }
     };
-    let Some(base) = base.filter(|base| base != branch) else {
-        return Ok(None);
+    let Some(base) = base else {
+        return Ok(Err(format!(
+            "The base branch is unknown: the remote `{remote}` records no default branch."
+        )));
     };
+    if base == branch {
+        return Ok(Err(format!(
+            "This checkout is on the base branch `{base}`. Open a pull request from another branch."
+        )));
+    }
     let host = repository.split('/').next().unwrap_or_default();
-    // A zero output limit keeps the printed token out of memory.
+    // Only the exit status matters: a zero limit discards the printed token as it is read.
     let signed_in = git
         .exec("gh", cwd, &["auth", "token", "--hostname", host], 0)
         .await
         .is_ok_and(|out| out.code == 0);
-    Ok(signed_in.then_some(PullRequestTarget {
+    if !signed_in {
+        return Ok(Err(format!(
+            "The GitHub CLI is not installed or not signed in to {host}."
+        )));
+    }
+    Ok(Ok(PullRequestTarget {
         remote,
         repository,
         base,
@@ -262,9 +304,9 @@ async fn capabilities(git: Git<'_>, cwd: &str) -> Result<Value, Failure> {
     let branch = status.branch.as_deref().filter(|_| !status.conflicted);
     let (amend, push, pull_request) = match branch {
         Some(branch) if status.has_commit => (
-            amendable(git, cwd, branch).await?,
+            not_amendable(git, cwd, &status, branch).await?.is_none(),
             push_remote(git, cwd, branch).await?.is_some(),
-            pull_request_target(git, cwd, branch).await?.is_some(),
+            pull_request_target(git, cwd, branch).await?.is_ok(),
         ),
         _ => (false, false, false),
     };
@@ -285,20 +327,20 @@ async fn commit(
 ) -> Result<Value, Failure> {
     check_title(title)?;
     let status = status(git, cwd).await?;
-    let branch = status
-        .branch
-        .ok_or_else(|| Failure::new("detached_head", "Switch to a branch before committing."))?;
+    let branch = status.branch.clone().ok_or_else(|| {
+        Failure::new(
+            "detached_head",
+            format!("{DETACHED} Finish it or switch to a branch before committing."),
+        )
+    })?;
     if status.conflicted {
         return Err(Failure::new(
             "conflicts",
             "Resolve the conflicted files before committing.",
         ));
     }
-    if amend && !(status.has_commit && amendable(git, cwd, &branch).await?) {
-        return Err(Failure::new(
-            "not_amendable",
-            "The last commit is shared with another branch, tag or remote. Amending it would need a force-push.",
-        ));
+    if amend && let Some(reason) = not_amendable(git, cwd, &status, &branch).await? {
+        return Err(Failure::new("not_amendable", reason));
     }
     if !amend && !status.changed {
         return Err(Failure::new(
@@ -329,6 +371,8 @@ async fn commit(
     Ok(json!({"branch": branch, "head": head}))
 }
 
+const DETACHED: &str = "This checkout is not on a branch, as during a rebase or bisect or after checking out a commit.";
+
 fn check_title(title: &str) -> Result<(), Failure> {
     if title.trim().is_empty() || title.contains('\n') {
         return Err(Failure::new("invalid_request", "Write a one-line title."));
@@ -339,12 +383,21 @@ fn check_title(title: &str) -> Result<(), Failure> {
 /// Pushes the branch to the same name on its remote, never forcing.
 async fn push(git: Git<'_>, cwd: &str) -> Result<Value, Failure> {
     let status = status(git, cwd).await?;
-    let branch = status.branch.filter(|_| status.has_commit).ok_or_else(|| {
-        Failure::new(
-            "detached_head",
-            "Switch to a branch with a commit before pushing.",
-        )
-    })?;
+    let branch = match status.branch {
+        Some(branch) if status.has_commit => branch,
+        Some(_) => {
+            return Err(Failure::new(
+                "detached_head",
+                "This branch has no commit to push yet.",
+            ));
+        }
+        None => {
+            return Err(Failure::new(
+                "detached_head",
+                format!("{DETACHED} Switch to a branch before pushing."),
+            ));
+        }
+    };
     let remote = push_remote(git, cwd, &branch)
         .await?
         .ok_or_else(|| Failure::new("no_remote", "This repository has no remote to push to."))?;
@@ -384,15 +437,12 @@ async fn pull_request(git: Git<'_>, cwd: &str, title: &str, body: &str) -> Resul
     let branch = status(git, cwd).await?.branch.ok_or_else(|| {
         Failure::new(
             "detached_head",
-            "Switch to a branch before opening a pull request.",
+            format!("{DETACHED} Switch to a branch before opening a pull request."),
         )
     })?;
-    let target = pull_request_target(git, cwd, &branch).await?.ok_or_else(|| {
-        Failure::new(
-            "pull_request_unavailable",
-            "Opening a pull request needs a remote the GitHub CLI is signed in to and a base branch.",
-        )
-    })?;
+    let target = pull_request_target(git, cwd, &branch)
+        .await?
+        .map_err(|reason| Failure::new("pull_request_unavailable", reason))?;
     let pushed = workspace::rev(
         git,
         cwd,
