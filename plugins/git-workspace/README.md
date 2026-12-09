@@ -43,7 +43,7 @@ The push remote follows Git's `branch.<name>.pushRemote`, `remote.pushDefault` a
 
 ## Build and install
 
-Install Git on the host and the Rust `wasm32-wasip2` target. Extract Mimir SDK 0.16.0 using the repository's [packaged SDK setup](../../README.md#packaged-sdk-setup). From the repository root, run:
+Install Git on the host and the Rust `wasm32-wasip2` target. Package SDK 0.16.0 from Mimir commit `7ee5821a` with the repository's [packaged SDK setup](../../README.md#packaged-sdk-setup). From the repository root, run:
 
 ```sh
 cargo test --locked --manifest-path plugins/git-workspace/Cargo.toml \
