@@ -17,10 +17,12 @@ Send the following command tails to the new conversation. The return value is JS
 | Request | Result |
 | --- | --- |
 | `{"op":"inspect"}` | `checkout`, `branch`, `head`, `base` and workspace `id`. Detached HEAD has a null branch. |
-| `{"op":"changes","comparison":"task"}` | Changed paths with status, rename source when available, comparison base, and next page offset. Pass `offset` to read the next page. |
+| `{"op":"changes","comparison":"task"}` | Changed paths with status, rename source when available, added and deleted line counts, comparison base, totals for the whole listing, and next page offset. Pass `offset` to read the next page. |
 | `{"op":"patch","comparison":"task","path":"src/parser.rs"}` | A unified patch with its revision, or a `binary`, `too_large`, `unchanged` or `refresh_required` result. Include the row's `old_path` for a rename and `untracked: true` for an untracked file. |
 
 The uncommitted comparison shows the working tree against HEAD, plus untracked files. Staged and unstaged edits that cancel each other produce no net patch. For a row with status `untracked`, pass `untracked: true` to patch and feedback. This identifies the correct row when deleting a tracked file from the index and leaving an untracked replacement at the same path.
+
+Line counts follow `git diff --numstat`. A binary file has null counts and adds nothing to the totals. When more than 200 untracked files are listed, their counts and both totals are null.
 
 File lists and patches reflect Git state at the time of each request. Fetch patches when the user opens a file. The page offset refers to the current listing. Refresh the list when the checkout changes.
 

@@ -1,4 +1,5 @@
 use crate::{Git, GitOutput, workspace};
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -8,6 +9,7 @@ use std::fmt::Write;
 const PAGE_BYTES: usize = 12 * 1024;
 const INDEX_BYTES: usize = 512 * 1024;
 const MAX_COMMENTS: usize = 12;
+const UNTRACKED_COUNT_LIMIT: usize = 200;
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -57,6 +59,9 @@ struct File<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     old_path: Option<&'a str>,
     status: &'static str,
+    /// Null for binary files and for files Git could not count.
+    additions: Option<u64>,
+    deletions: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -130,10 +135,31 @@ fn utf8(field: &[u8]) -> Result<&str, String> {
     std::str::from_utf8(field).map_err(|_| "This repository contains a non-UTF-8 path.".into())
 }
 
+type Lines = Option<(u64, u64)>;
+
+fn counts(field: &[u8]) -> Result<(Lines, &[u8]), String> {
+    let mut parts = field.splitn(3, |b| *b == b'\t');
+    let mut number = || {
+        let part = parts.next().ok_or("Incomplete Git line count.")?;
+        Ok::<_, String>(utf8(part)?.parse::<u64>().ok())
+    };
+    let (additions, deletions) = (number()?, number()?);
+    let path = parts.next().ok_or("Incomplete Git line count.")?;
+    Ok((additions.zip(deletions), path))
+}
+
+/// Parses `git diff --raw --numstat -z`: every raw record, then every count.
 fn tracked_records(bytes: &[u8]) -> Result<Vec<File<'_>>, String> {
-    let mut fields = bytes.split(|b| *b == 0).filter(|field| !field.is_empty());
+    let mut fields = bytes
+        .split(|b| *b == 0)
+        .filter(|field| !field.is_empty())
+        .peekable();
     let mut files = Vec::new();
-    while let Some(status) = fields.next() {
+    while let Some(header) = fields.next_if(|field| field.first() == Some(&b':')) {
+        let status = header
+            .rsplit(|b| *b == b' ')
+            .next()
+            .ok_or("Incomplete Git file record.")?;
         let mut path = utf8(fields.next().ok_or("Incomplete Git file record.")?)?;
         let mut old_path = None;
         let status = match status.first() {
@@ -157,9 +183,50 @@ fn tracked_records(bytes: &[u8]) -> Result<Vec<File<'_>>, String> {
             path,
             old_path,
             status,
+            additions: None,
+            deletions: None,
         });
     }
+    let mut counted = std::collections::HashMap::new();
+    while let Some(field) = fields.next() {
+        let (lines, mut path) = counts(field)?;
+        if path.is_empty() {
+            fields.next();
+            path = fields.next().ok_or("Incomplete Git rename count.")?;
+        }
+        counted.insert(utf8(path)?, lines);
+    }
+    for file in &mut files {
+        let lines = counted.get(file.path).copied().flatten();
+        file.additions = lines.map(|(added, _)| added);
+        file.deletions = lines.map(|(_, deleted)| deleted);
+    }
     Ok(files)
+}
+
+async fn untracked_counts(git: Git<'_>, root: &str, path: &str) -> Lines {
+    let out = git
+        .run(
+            root,
+            &[
+                "diff",
+                "--no-index",
+                "--numstat",
+                "-z",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--",
+                "/dev/null",
+                path,
+            ],
+            4096,
+        )
+        .await
+        .ok()?;
+    if !matches!(out.code, 0 | 1) || out.truncated {
+        return None;
+    }
+    counts(out.stdout.split(|b| *b == 0).next()?).ok()?.0
 }
 
 async fn changes(git: Git<'_>, root: &str, base: &str, offset: usize) -> Result<Value, String> {
@@ -168,7 +235,8 @@ async fn changes(git: Git<'_>, root: &str, base: &str, offset: usize) -> Result<
             root,
             &[
                 "diff",
-                "--name-status",
+                "--raw",
+                "--numstat",
                 "-z",
                 "--find-renames",
                 "--no-ext-diff",
@@ -189,14 +257,38 @@ async fn changes(git: Git<'_>, root: &str, base: &str, offset: usize) -> Result<
         .await?,
     )?;
     let mut files = tracked_records(&tracked)?;
-    for raw in others.split(|b| *b == 0).filter(|field| !field.is_empty()) {
+    let untracked = others
+        .split(|b| *b == 0)
+        .filter(|field| !field.is_empty())
+        .map(utf8)
+        .collect::<Result<Vec<_>, _>>()?;
+    // Counting an untracked file takes one Git process each, so a large
+    // listing reports unknown totals instead.
+    let counted = untracked.len() <= UNTRACKED_COUNT_LIMIT;
+    let lines: Vec<Lines> = if counted {
+        futures::stream::iter(&untracked)
+            .map(|path| untracked_counts(git, root, path))
+            .buffered(16)
+            .collect()
+            .await
+    } else {
+        Vec::new()
+    };
+    for (index, path) in untracked.into_iter().enumerate() {
+        let lines = lines.get(index).copied().flatten();
         files.push(File {
-            path: utf8(raw)?,
+            path,
             old_path: None,
             status: "untracked",
+            additions: lines.map(|(added, _)| added),
+            deletions: lines.map(|(_, deleted)| deleted),
         });
     }
     files.sort_by(|a, b| (a.path, a.status).cmp(&(b.path, b.status)));
+    let total = |pick: fn(&File) -> Option<u64>| {
+        counted.then(|| files.iter().filter_map(pick).sum::<u64>())
+    };
+    let (additions, deletions) = (total(|f| f.additions), total(|f| f.deletions));
     let mut page = Vec::new();
     let mut size = 0;
     for file in files.iter().skip(offset).take(100) {
@@ -211,9 +303,14 @@ async fn changes(git: Git<'_>, root: &str, base: &str, offset: usize) -> Result<
         page.push(file);
     }
     let next = offset.saturating_add(page.len());
-    Ok(
-        json!({"files":page, "base":base, "total":files.len(), "next_offset":(next < files.len()).then_some(next)}),
-    )
+    Ok(json!({
+        "files": page,
+        "base": base,
+        "total": files.len(),
+        "additions": additions,
+        "deletions": deletions,
+        "next_offset": (next < files.len()).then_some(next),
+    }))
 }
 
 fn validate_path(path: &str) -> Result<(), String> {
