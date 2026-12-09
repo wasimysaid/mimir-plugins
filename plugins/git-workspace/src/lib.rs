@@ -1,4 +1,6 @@
 #[cfg(any(target_os = "wasi", test))]
+mod actions;
+#[cfg(any(target_os = "wasi", test))]
 mod diff;
 #[cfg(any(target_os = "wasi", test))]
 mod workspace;
@@ -56,6 +58,7 @@ const GIT_OPTIONS: &[&str] = &[
 enum Request {
     Workspace(workspace::Request),
     Review(diff::Request),
+    Action(actions::Request),
 }
 
 #[cfg(any(target_os = "wasi", test))]
@@ -73,6 +76,7 @@ async fn command(git: Git<'_>, cwd: &str, tail: &str) -> Result<String, String> 
     let response = match request {
         Request::Workspace(request) => workspace::dispatch(git, cwd, request).await?,
         Request::Review(request) => diff::dispatch(git, cwd, request).await?,
+        Request::Action(request) => actions::dispatch(git, cwd, request).await,
     }
     .to_string();
     if response.len() > 16 * 1024 {

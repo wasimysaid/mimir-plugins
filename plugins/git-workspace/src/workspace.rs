@@ -61,7 +61,11 @@ fn base_branch_key(id: &str) -> String {
     format!("mimir-workspace.{id}.baseBranch")
 }
 
-async fn rev(git: Git<'_>, cwd: &str, reference: &str) -> Result<Option<String>, String> {
+pub(crate) async fn rev(
+    git: Git<'_>,
+    cwd: &str,
+    reference: &str,
+) -> Result<Option<String>, String> {
     let out = git
         .run(cwd, &["rev-parse", "--verify", "--quiet", reference], 1024)
         .await?;

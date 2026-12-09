@@ -47,6 +47,18 @@ For each note, keep the patch revision, the two inclusive one-based line numbers
 
 The result contains a `text` draft and `stale_count`. If the patch changed, the draft preserves the original excerpt and marks it as changed since review. Studio can let the user edit the draft and submit it through its regular prompt action. Requests and serialized results fit the Studio command transport's 16 KiB limit. Split larger reviews into smaller requests.
 
+## Commit changes
+
+These requests act on the invoking checkout. They are user actions: the plugin registers no model tool. Each result is `{"ok":true,...}` or `{"ok":false,"code":"...","message":"..."}`, where the message is plain language a frontend can show.
+
+| Request | Result |
+| --- | --- |
+| `{"op":"capabilities"}` | Booleans for each action that would succeed now: `commit` (on a branch, with changes and no conflicts) and `amend` (no other branch, tag, remote branch or workspace base holds the last commit, so no force-push is needed). |
+| `{"op":"commit","title":"...","body":"..."}` | Stages every change, including untracked files, and commits. Returns `branch` and the new `head`. |
+| `{"op":"amend","title":"...","body":"..."}` | Stages every change and replaces the last commit and its message. |
+
+Commit hooks run as usual. A hook or Git failure returns `commit_failed` with Git's own message.
+
 ## Build and install
 
 Install Git on the host and the Rust `wasm32-wasip2` target. Extract Mimir SDK 0.16.0 using the repository's [packaged SDK setup](../../README.md#packaged-sdk-setup). From the repository root, run:
