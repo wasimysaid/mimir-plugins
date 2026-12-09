@@ -4,26 +4,22 @@ use std::{
 };
 
 use mimir_plugin_sdk::{
-    CallContext, Capability, Commands, Plugin, ToolExecution, ToolPreExecution,
+    CallContext, Capability, Commands, Plugin, ShellLaunch, ToolPreExecution,
     exports::human_command_handler::{CommandOutcome, CommandRequest},
     has, json,
     raw::{
         agent_handlers, agent_interception, agent_types as ai, host_paths, human_commands, process,
-        session_control, tool_catalog,
+        session_control,
     },
-    tool, tool_updates,
     wit_bindgen::StreamResult,
     wit_stream,
 };
 use serde::{Deserialize, Serialize};
 
-const NAME: &str = "shell";
+const SHELL: &str = "shell";
 const PERMISSIONS: &str = "permissions";
 const EDIT_TOOLS: [&str; 2] = ["edit_file", "write_file"];
 const EDIT_REASON: &str = "Ask before edits is on, so the user decides on each file edit.";
-const OUTPUT_LIMIT: usize = 32 * 1024;
-const SUMMARY: &str =
-    "Run a foreground terminal command from the current Studio project in Build mode.";
 
 #[derive(Copy, Clone, Default, PartialEq, Eq, Debug, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -54,12 +50,6 @@ enum Edits {
     Allow,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Request {
-    command: String,
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Change {
@@ -68,43 +58,27 @@ struct Change {
     allow_edits_until_goal_ends: Option<bool>,
 }
 
+#[derive(Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum ShellAction {
+    #[default]
+    Run,
+    Inspect,
+    Terminate,
+}
+
+/// The part of the native `shell` input this plugin reads.
+#[derive(Deserialize)]
+struct ShellInput {
+    #[serde(default)]
+    action: ShellAction,
+    #[serde(default)]
+    command: String,
+}
+
 struct Runner {
     python: String,
     script: String,
-}
-
-struct Output {
-    code: Option<i32>,
-    stdout: String,
-    stderr: String,
-}
-
-impl Output {
-    fn tool_result(self) -> ai::ToolResult {
-        let mut result = format!(
-            "Exit status: {}",
-            self.code
-                .map_or_else(|| "terminated".to_string(), |n| n.to_string())
-        );
-        if !self.stdout.is_empty() {
-            result.push('\n');
-            result.push_str(&self.stdout);
-        }
-        if !self.stderr.is_empty() {
-            result.push_str("\nstderr:\n");
-            result.push_str(&self.stderr);
-        }
-        ai::ToolResult {
-            is_error: self.code != Some(0),
-            ..tool::text(result)
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Action {
-    Check,
-    Run,
 }
 
 impl Runner {
@@ -115,21 +89,12 @@ impl Runner {
         })
     }
 
-    async fn invoke(
-        &self,
-        context: &CallContext,
-        request: &Request,
-        mode: Mode,
-        action: Action,
-    ) -> Result<Output, String> {
-        let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-        let working_directory =
-            host_paths::to_host(cwd.to_str().ok_or("Workspace path must be UTF-8")?)?;
-        let request = serde_json::to_vec(request).map_err(|e| e.to_string())?;
-        let verb = match action {
-            Action::Check => "check",
-            Action::Run => "run",
-        };
+    /// The runner's verdict on a command: 0 runs, 10 asks. `None` when it exited
+    /// without a code or could not be started.
+    async fn check(&self, context: &CallContext, command: &str, mode: Mode) -> Option<i32> {
+        let cwd = std::env::current_dir().ok()?;
+        let working_directory = host_paths::to_host(cwd.to_str()?).ok()?;
+        let request = serde_json::json!({ "command": command }).to_string();
         let (mut input, reader) = wit_stream::new();
         let running = process::start(
             context,
@@ -139,82 +104,65 @@ impl Runner {
                     "-I".into(),
                     self.script.clone(),
                     mode.label().into(),
-                    verb.into(),
+                    "check".into(),
                 ],
                 working_directory: Some(working_directory),
                 environment: Vec::new(),
             },
             Some(reader),
         )
-        .map_err(|e| format!("Could not start the Studio terminal: {e:?}"))?;
-        let stream = matches!(action, Action::Run);
-        let (unsent, stdout, stderr, status, stdin_status) = futures::join!(
+        .ok()?;
+        let (unsent, (), (), status, stdin_status) = futures::join!(
             async {
-                let remaining = input.write_all(request).await;
+                let remaining = input.write_all(request.into_bytes()).await;
                 drop(input);
                 remaining
             },
-            output(
-                context,
-                running.stdout,
-                stream.then_some(tool_updates::stdout)
-            ),
-            output(
-                context,
-                running.stderr,
-                stream.then_some(tool_updates::stderr)
-            ),
+            drain(running.stdout),
+            drain(running.stderr),
             async { running.completion.await },
             async { running.stdin_completion.await }
         );
-        let status = status.map_err(|e| format!("Studio terminal stopped: {e:?}"))?;
         if !unsent.is_empty() || stdin_status.is_err() {
-            return Err("Studio terminal did not receive the complete command.".into());
+            return None;
         }
-        Ok(Output {
-            code: status.code,
-            stdout: stdout?,
-            stderr: stderr?,
+        status.ok()?.code
+    }
+
+    /// Wraps a launch in `python -I RUNNER MODE exec SESSION ROOT`, followed by
+    /// the shell's own argv.
+    fn launcher(&self, mode: Mode, session: ai::Mode) -> Result<ai::ShellLauncher, String> {
+        let root = std::env::current_dir().map_err(|e| e.to_string())?;
+        let root = host_paths::to_host(root.to_str().ok_or("Project path must be UTF-8")?)?;
+        let session = match session {
+            ai::Mode::Build => "build",
+            ai::Mode::Plan => "plan",
+        };
+        Ok(ai::ShellLauncher {
+            program: self.python.clone(),
+            arguments: vec![
+                "-I".into(),
+                self.script.clone(),
+                mode.label().into(),
+                "exec".into(),
+                session.into(),
+                root,
+            ],
         })
     }
 }
 
-type Report = fn(&CallContext, Vec<u8>) -> Result<(), String>;
-
-async fn output(
-    context: &CallContext,
-    mut stream: process::Output,
-    report: Option<Report>,
-) -> Result<String, String> {
-    let mut bytes = Vec::new();
-    let mut truncated = false;
+async fn drain(mut output: process::Output) {
     loop {
-        let (state, chunk) = stream.data.read(Vec::with_capacity(8192)).await;
-        let len = chunk.len().min(OUTPUT_LIMIT - bytes.len());
-        if len > 0 {
-            bytes.extend_from_slice(&chunk[..len]);
-            if let Some(report) = report {
-                report(context, chunk[..len].to_vec())?;
-            }
-        }
-        truncated |= len < chunk.len();
+        let (state, _) = output.data.read(Vec::with_capacity(1024)).await;
         if matches!(state, StreamResult::Dropped) {
-            break;
+            return;
         }
     }
-    stream
-        .completion
-        .await
-        .map_err(|e| format!("Studio terminal output failed: {e:?}"))?;
-    let mut text = String::from_utf8_lossy(&bytes).into_owned();
-    if truncated {
-        text.push_str("\n[output truncated]");
-    }
-    Ok(text)
 }
 
-// A declined or cancelled call can finish without an execution callback. Keep a bounded
-// set of one-use admissions, and reject a late call if its entry has been retired.
+// A declined or cancelled call never launches. Keep a bounded set of one-use
+// admissions, and refuse a late launch whose entry has been retired.
 #[derive(Default)]
 struct Permissions {
     mode: Cell<Mode>,
@@ -282,65 +230,40 @@ impl Permissions {
 struct Terminal {
     runner: Option<Runner>,
     permissions: Permissions,
-    _tool: Option<tool_catalog::Registration>,
     _command: Option<human_commands::Registration>,
 }
 
 impl Plugin for Terminal {
     async fn activate(_: &CallContext) -> Result<Self, String> {
         let runner = Runner::from_host();
-        let registration = if has(Capability::ToolCatalog) && has(Capability::AgentRuntime) {
-            if let Some(current) = tool_catalog::inspect(NAME) {
-                let descriptor = tool_catalog::Descriptor {
-                    name: NAME.into(),
-                    summary: SUMMARY.into(),
-                    usage: SUMMARY.into(),
-                    input_schema: json::encode(serde_json::json!({
-                        "type":"object","properties":{"command":{"type":"string"}},
-                        "required":["command"],"additionalProperties":false
-                    })),
-                    examples: vec![r#"{"command":"git status --short"}"#.into()],
-                    recovery: "Check the command and the selected worktree.".into(),
-                    permission_level: tool_catalog::PermissionLevel::Execute,
-                    presentation: tool::presentation(
-                        "Studio terminal",
-                        tool::ToolDisplayKind::Shell,
-                    ),
-                };
+        let intercepts = has(Capability::AgentRuntime);
+        if intercepts {
+            for (id, point) in [
+                ("approve-studio-shell", ai::Point::ToolPreExecution),
+                ("launch-studio-shell", ai::Point::ShellLaunch),
+            ] {
                 agent_interception::register(
-                    agent_handlers::AgentInterceptor::new("approve-studio-shell"),
-                    agent_interception::Point::ToolPreExecution,
-                    agent_interception::Placement::Normal,
+                    agent_handlers::AgentInterceptor::new(id),
+                    point,
+                    ai::Placement::Normal,
                 )?;
-                Some(tool_catalog::publish(vec![tool_catalog::Contribution {
-                    descriptor,
-                    callback: agent_handlers::AgentInterceptor::new(NAME),
-                    expected_generation: Some(current.generation),
-                    pin_predecessor: false,
-                }])?)
-            } else {
-                None
             }
+        }
+        let command = if intercepts && runner.is_some() && has(Capability::HumanCommands) {
+            Some(human_commands::add(&human_commands::Descriptor {
+                name: PERMISSIONS.into(),
+                description: "Show or choose this conversation's Studio permissions".into(),
+                argument: human_commands::Argument::Optional("JSON permissions change".into()),
+                availability: human_commands::Availability::Any,
+                aliases: Vec::new(),
+                order: 0,
+            })?)
         } else {
             None
         };
-        let command =
-            if registration.is_some() && runner.is_some() && has(Capability::HumanCommands) {
-                Some(human_commands::add(&human_commands::Descriptor {
-                    name: PERMISSIONS.into(),
-                    description: "Show or choose this conversation's Studio permissions".into(),
-                    argument: human_commands::Argument::Optional("JSON permissions change".into()),
-                    availability: human_commands::Availability::Any,
-                    aliases: Vec::new(),
-                    order: 0,
-                })?)
-            } else {
-                None
-            };
         Ok(Self {
             runner,
             permissions: Permissions::default(),
-            _tool: registration,
             _command: command,
         })
     }
@@ -386,39 +309,65 @@ impl Commands for Terminal {
     }
 }
 
-async fn session_state(
-    context: &CallContext,
-) -> Result<Option<session_control::ViewState>, String> {
+async fn active_goal(context: &CallContext) -> Result<Option<String>, String> {
     let Some(session) = session_control::current(context)
         .map_err(|e| format!("Could not resolve the Studio session: {e:?}"))?
     else {
         return Ok(None);
     };
-    session
+    let state = session
         .state(context)
         .await
-        .map(Some)
-        .map_err(|e| format!("Could not read the Studio session: {e:?}"))
-}
-
-async fn active_goal(context: &CallContext) -> Result<Option<String>, String> {
-    Ok(session_state(context)
-        .await?
-        .and_then(|state| state.goal)
+        .map_err(|e| format!("Could not read the Studio session: {e:?}"))?;
+    Ok(state
+        .goal
         .filter(|goal| goal.phase == session_control::GoalPhase::Active)
         .map(|goal| goal.id))
 }
 
-async fn require_build_session(context: &CallContext) -> Result<(), String> {
-    let state = session_state(context)
-        .await?
-        .ok_or("The Studio terminal requires a live Build session.")?;
-    match state.configuration.mode {
-        session_control::Mode::Build => Ok(()),
-        session_control::Mode::Plan => Err(
-            "Use read-only project tools in Plan mode or switch to Build to run terminal commands."
-                .into(),
-        ),
+impl Terminal {
+    /// Admits a native shell run under the current terminal mode, asking first
+    /// when the mode or the runner's check says so.
+    async fn review_shell(
+        &self,
+        context: &CallContext,
+        input: ai::ToolPreExecution,
+    ) -> ai::ToolPreExecutionOutcome {
+        let Some(runner) = self.runner.as_ref() else {
+            return ai::ToolPreExecutionOutcome::Continue(input);
+        };
+        let Ok(ShellInput {
+            action: ShellAction::Run,
+            command,
+        }) = json::from_wire(input.input.clone())
+        else {
+            return ai::ToolPreExecutionOutcome::Continue(input);
+        };
+        let mode = self.permissions.mode.get();
+        let ask = match mode {
+            Mode::Ask => true,
+            Mode::Off | Mode::Full => false,
+            Mode::Auto => match runner.check(context, &command, mode).await {
+                Some(0) => false,
+                Some(10) => true,
+                _ => {
+                    return ai::ToolPreExecutionOutcome::Deny(ai::ToolPreExecutionDecision {
+                        value: input,
+                        reason: "Studio could not check the terminal command.".into(),
+                    });
+                }
+            },
+        };
+        self.permissions
+            .admit(input.tool_call_id.clone(), command, mode);
+        if ask {
+            ai::ToolPreExecutionOutcome::Ask(ai::ToolPreExecutionDecision {
+                value: input,
+                reason: "Run this command in the project's Studio sandbox.".into(),
+            })
+        } else {
+            ai::ToolPreExecutionOutcome::Continue(input)
+        }
     }
 }
 
@@ -433,90 +382,33 @@ impl ToolPreExecution for Terminal {
             self.refresh_edit_grant(context).await?;
             return Ok(self.permissions.review_edit(input));
         }
-        if input.tool_name != NAME {
-            return Ok(ai::ToolPreExecutionOutcome::Continue(input));
+        if input.tool_name == SHELL {
+            return Ok(self.review_shell(context, input).await);
         }
-        let Some(runner) = self.runner.as_ref() else {
-            return Ok(ai::ToolPreExecutionOutcome::Deny(
-                ai::ToolPreExecutionDecision {
-                    value: input,
-                    reason: "Studio terminal is unavailable.".into(),
-                },
-            ));
-        };
-        if let Err(reason) = require_build_session(context).await {
-            return Ok(ai::ToolPreExecutionOutcome::Deny(
-                ai::ToolPreExecutionDecision {
-                    value: input,
-                    reason,
-                },
-            ));
-        }
-        let request: Request = json::from_wire(input.input.clone())
-            .map_err(|e| format!("Invalid Studio terminal command: {e}"))?;
-        let mode = self.permissions.mode.get();
-        let ask = match mode {
-            Mode::Ask => true,
-            Mode::Off | Mode::Full => false,
-            Mode::Auto => {
-                let result = runner
-                    .invoke(context, &request, mode, Action::Check)
-                    .await?;
-                match result.code {
-                    Some(0) => false,
-                    Some(10) => true,
-                    _ => {
-                        return Ok(ai::ToolPreExecutionOutcome::Deny(
-                            ai::ToolPreExecutionDecision {
-                                value: input,
-                                reason: "Studio could not check the terminal command.".into(),
-                            },
-                        ));
-                    }
-                }
-            }
-        };
-        self.permissions
-            .admit(input.tool_call_id.clone(), request.command, mode);
-        if ask {
-            Ok(ai::ToolPreExecutionOutcome::Ask(
-                ai::ToolPreExecutionDecision {
-                    value: input,
-                    reason: "Run this command in the project's Studio sandbox.".into(),
-                },
-            ))
-        } else {
-            Ok(ai::ToolPreExecutionOutcome::Continue(input))
-        }
+        Ok(ai::ToolPreExecutionOutcome::Continue(input))
     }
 }
 
-impl ToolExecution for Terminal {
-    async fn intercept_tool_execution(
+impl ShellLaunch for Terminal {
+    async fn intercept_shell_launch(
         &self,
-        context: &CallContext,
+        _: &CallContext,
         _: &str,
-        input: ai::ToolExecution,
-    ) -> Result<ai::ToolResult, String> {
+        launch: ai::ShellLaunch,
+    ) -> Result<Option<ai::ShellLauncher>, String> {
         let runner = self
             .runner
             .as_ref()
-            .ok_or("Studio terminal is unavailable.")?;
-        let request: Request = json::from_wire(input.input)
-            .map_err(|e| format!("Invalid Studio terminal command: {e}"))?;
+            .ok_or("Studio's terminal runner is unavailable.")?;
         let mode = self
             .permissions
-            .take(&input.tool_call_id, &request.command)
+            .take(&launch.tool_call_id, &launch.command)
             .ok_or("The terminal command or its permissions changed. Submit it again.")?;
-        require_build_session(context).await?;
-        Ok(runner
-            .invoke(context, &request, mode, Action::Run)
-            .await?
-            .tool_result())
+        runner.launcher(mode, launch.mode).map(Some)
     }
 }
 
-mimir_plugin_sdk::export!(Terminal, commands, tool_pre_execution, tool_execution);
+mimir_plugin_sdk::export!(Terminal, commands, tool_pre_execution, shell_launch);
 
 #[cfg(test)]
 mod tests {
@@ -607,6 +499,27 @@ mod tests {
         assert!(
             permissions.edit_grant.borrow().is_none(),
             "choosing a setting ends the grant"
+        );
+    }
+
+    #[test]
+    fn only_a_native_shell_run_needs_an_admission() {
+        let read = |input: serde_json::Value| {
+            let input: ShellInput = json::from_wire(json::encode(input)).unwrap();
+            (input.action == ShellAction::Run).then_some(input.command)
+        };
+        assert_eq!(read(serde_json::json!({"command":"ls"})), Some("ls".into()));
+        assert_eq!(
+            read(serde_json::json!({"action":"run","command":"pnpm dev","timeout_seconds":600})),
+            Some("pnpm dev".into())
+        );
+        assert_eq!(
+            read(serde_json::json!({"action":"inspect","session_id":4})),
+            None
+        );
+        assert_eq!(
+            read(serde_json::json!({"action":"terminate","session_id":4})),
+            None
         );
     }
 
