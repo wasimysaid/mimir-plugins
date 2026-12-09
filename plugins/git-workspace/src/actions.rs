@@ -356,20 +356,25 @@ async fn push(git: Git<'_>, cwd: &str) -> Result<Value, Failure> {
     args.extend(["--", &remote, &refspec]);
     let out = git.act(cwd, &args, 64 * 1024).await?;
     if out.code != 0 {
-        return Err(
-            if out
-                .stdout
-                .split(|b| *b == b'\n')
-                .any(|l| l.starts_with(b"!\t"))
-            {
-                Failure::new(
-                    "push_rejected",
-                    "The remote branch has commits this checkout does not have. Pull them before pushing.",
-                )
-            } else {
-                Failure::git("push_failed", "Git could not push", &out)
-            },
-        );
+        // A refused ref prints `!<tab>refspec<tab>[rejected] (reason)`. Only these
+        // two reasons mean the remote has commits this checkout lacks.
+        let behind = out.stdout.split(|b| *b == b'\n').any(|line| {
+            line.starts_with(b"!\t")
+                && [
+                    &b"\t[rejected] (fetch first)"[..],
+                    b"\t[rejected] (non-fast-forward)",
+                ]
+                .iter()
+                .any(|reason| line.ends_with(reason))
+        });
+        return Err(if behind {
+            Failure::new(
+                "push_rejected",
+                "The remote branch has commits this checkout does not have. Pull them before pushing.",
+            )
+        } else {
+            Failure::git("push_failed", "Git could not push", &out)
+        });
     }
     Ok(json!({"branch": branch, "remote": remote}))
 }

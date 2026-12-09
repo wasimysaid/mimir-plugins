@@ -173,6 +173,20 @@ fn push_publishes_the_branch_and_never_forces() {
     git(path, &["commit", "-q", "--allow-empty", "-m", "local"]);
     assert_eq!(act(path, json!({"op":"push"}))["code"], "push_rejected");
     assert_eq!(git(remote.path(), &["rev-parse", "main"]), elsewhere);
+
+    git(path, &["pull", "-q", "--rebase", "origin", "main"]);
+    let hook = remote.path().join("hooks/pre-receive");
+    fs::write(&hook, "#!/bin/sh\necho 'main is protected' >&2\nexit 1\n").unwrap();
+    fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let declined = act(path, json!({"op":"push"}));
+    assert_eq!(declined["code"], "push_failed", "{declined}");
+    assert!(
+        declined["message"]
+            .as_str()
+            .unwrap()
+            .contains("remote: main is protected"),
+        "{declined}"
+    );
 }
 
 #[test]
