@@ -345,11 +345,10 @@ impl Terminal {
         };
         let mode = self.permissions.mode.get();
         let ask = match mode {
-            Mode::Ask => true,
             Mode::Off | Mode::Full => false,
-            Mode::Auto => match runner.check(context, &command, mode).await {
-                Some(0) => false,
-                Some(10) => true,
+            Mode::Ask | Mode::Auto => match (mode, runner.check(context, &command, mode).await) {
+                (_, Some(0)) => false,
+                (Mode::Ask, _) | (_, Some(10)) => true,
                 _ => {
                     return ai::ToolPreExecutionOutcome::Deny(ai::ToolPreExecutionDecision {
                         value: input,
