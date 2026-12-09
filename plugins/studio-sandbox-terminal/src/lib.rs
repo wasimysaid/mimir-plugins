@@ -21,7 +21,7 @@ const SHELL: &str = "shell";
 const PERMISSIONS: &str = "permissions";
 const EDIT_TOOLS: [&str; 2] = ["edit_file", "write_file"];
 const EDIT_REASON: &str = "Ask before edits is on.";
-const ASK_REASON: &str = "It runs in Studio's sandbox, which confines it to this project.";
+const ASK_REASON: &str = "It runs in Studio's sandbox.";
 const UNREADABLE: &str =
     "This conversation's saved permissions could not be read, so the defaults are in use.";
 const UNSAVED: &str =

@@ -9,7 +9,7 @@ This optional headless Mimir plugin applies Studio's permissions to a Coding con
 | Run automatically (`off`) | Execute without asking. Require the OS sandbox. |
 | Full access (`full`) | Execute without asking and outside the OS sandbox. |
 
-In Plan mode every command runs inside the OS sandbox with the project read-only, including under Full access. Build mode restores the selected permission.
+In Plan mode every command runs inside the OS sandbox with the project read-only, including under Full access. Build mode restores the selected permission. The plugin asks only in Ask and Approve for me, whose runs always start in the sandbox, so an approval's reason reads `It runs in Studio's sandbox.` Approving a command does not widen the sandbox: a command that writes outside the project fails with `Read-only file system`, and what it writes to `/tmp` goes to the sandbox's private `/tmp`, which ends with the run.
 
 With Ask before edits (`"edits":"ask"`), every `edit_file` and `write_file` call waits for the user's approval. The approval details carry the tool's input, so a frontend can show the edit as a diff. If the user denies it, the model's tool result reads "The user denied this tool call." The default, `"edits":"allow"`, passes every edit through unchanged.
 
