@@ -1,15 +1,13 @@
-use std::{
-    cell::{Cell, RefCell},
-    collections::VecDeque,
-};
+use std::{cell::RefCell, collections::VecDeque};
 
 use mimir_plugin_sdk::{
     CallContext, Capability, Commands, Plugin, ShellLaunch, ToolPreExecution,
     exports::human_command_handler::{CommandOutcome, CommandRequest},
     has, json,
     raw::{
-        agent_handlers, agent_interception, agent_types as ai, host_paths, human_commands, process,
-        session_control,
+        agent_handlers, agent_interception, agent_types as ai, host_paths, human_commands,
+        plugin_state::{self, StateScope},
+        process, session_control,
     },
     wit_bindgen::StreamResult,
     wit_stream,
@@ -21,7 +19,7 @@ const PERMISSIONS: &str = "permissions";
 const EDIT_TOOLS: [&str; 2] = ["edit_file", "write_file"];
 const EDIT_REASON: &str = "Ask before edits is on, so the user decides on each file edit.";
 
-#[derive(Copy, Clone, Default, PartialEq, Eq, Debug, Deserialize)]
+#[derive(Copy, Clone, Default, PartialEq, Eq, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Mode {
     Ask,
@@ -161,22 +159,57 @@ async fn drain(mut output: process::Output) {
     }
 }
 
+/// What the user chose for this session. Stored under the session's ID in the
+/// plugin's global state, so it survives a Mimir restart.
+#[derive(Clone, Default, PartialEq, Eq, Debug, Deserialize, Serialize)]
+struct Settings {
+    terminal: Mode,
+    edits: Edits,
+    /// The goal whose end revokes the user's "allow edits until the goal ends".
+    edit_grant: Option<String>,
+}
+
 // A declined or cancelled call never launches. Keep a bounded set of one-use
 // admissions, and refuse a late launch whose entry has been retired.
 #[derive(Default)]
 struct Permissions {
-    mode: Cell<Mode>,
-    edits: Cell<Edits>,
-    /// The goal whose end revokes the user's "allow edits until the goal ends".
-    edit_grant: RefCell<Option<String>>,
+    settings: RefCell<Settings>,
     admissions: RefCell<VecDeque<(String, String, Mode)>>,
+    key: Option<Vec<u8>>,
 }
 
 impl Permissions {
-    fn select(&self, mode: Mode) {
-        if self.mode.replace(mode) != mode {
+    fn restore(session: Option<String>) -> Self {
+        let key = session.map(|id| format!("permissions/{id}").into_bytes());
+        let settings = key
+            .as_ref()
+            .and_then(|key| plugin_state::get(StateScope::Global, key).ok()?)
+            .and_then(|entry| serde_json::from_slice(&entry.value).ok())
+            .unwrap_or_default();
+        Self {
+            settings: RefCell::new(settings),
+            admissions: RefCell::default(),
+            key,
+        }
+    }
+
+    fn mode(&self) -> Mode {
+        self.settings.borrow().terminal
+    }
+
+    /// Saves `next` before applying it, so what the user sees is what a restart restores.
+    fn apply(&self, next: Settings) -> Result<(), String> {
+        if *self.settings.borrow() == next {
+            return Ok(());
+        }
+        if let Some(key) = &self.key {
+            store(key, &next)
+                .map_err(|e| format!("Could not save the Studio permissions: {e:?}"))?;
+        }
+        if self.settings.replace(next).terminal != self.mode() {
             self.admissions.borrow_mut().clear();
         }
+        Ok(())
     }
 
     fn admit(&self, id: String, command: String, mode: Mode) {
@@ -192,23 +225,35 @@ impl Permissions {
         let mut admissions = self.admissions.borrow_mut();
         let index = admissions.iter().position(|(call, _, _)| call == id)?;
         let (_, admitted, mode) = admissions.remove(index)?;
-        (admitted == command && self.mode.get() == mode).then_some(mode)
+        (admitted == command && self.mode() == mode).then_some(mode)
     }
 
-    fn select_edits(&self, edits: Edits) {
-        self.edits.set(edits);
-        self.edit_grant.replace(None);
-    }
-
-    fn expire_edit_grant(&self, active_goal: Option<&str>) {
-        let mut grant = self.edit_grant.borrow_mut();
-        if grant.as_deref() != active_goal {
-            *grant = None;
+    fn change(&self, change: Change, active_goal: Option<String>) -> Result<(), String> {
+        let mut next = self.settings.borrow().clone();
+        if let Some(mode) = change.terminal {
+            next.terminal = mode;
         }
+        if let Some(edits) = change.edits {
+            next.edits = edits;
+            next.edit_grant = None;
+        }
+        if change.allow_edits_until_goal_ends.is_some() {
+            next.edit_grant = active_goal;
+        }
+        self.apply(next)
+    }
+
+    fn expire_edit_grant(&self, active_goal: Option<&str>) -> Result<(), String> {
+        let mut next = self.settings.borrow().clone();
+        if next.edit_grant.as_deref() != active_goal {
+            next.edit_grant = None;
+        }
+        self.apply(next)
     }
 
     fn review_edit(&self, input: ai::ToolPreExecution) -> ai::ToolPreExecutionOutcome {
-        if self.edits.get() == Edits::Allow || self.edit_grant.borrow().is_some() {
+        let settings = self.settings.borrow();
+        if settings.edits == Edits::Allow || settings.edit_grant.is_some() {
             return ai::ToolPreExecutionOutcome::Continue(input);
         }
         ai::ToolPreExecutionOutcome::Ask(ai::ToolPreExecutionDecision {
@@ -218,12 +263,32 @@ impl Permissions {
     }
 
     fn display(&self) -> String {
+        let settings = self.settings.borrow();
         serde_json::json!({
-            "terminal": self.mode.get().label(),
-            "edits": self.edits.get(),
-            "allow_edits_until_goal_ends": self.edit_grant.borrow().is_some(),
+            "terminal": settings.terminal,
+            "edits": settings.edits,
+            "allow_edits_until_goal_ends": settings.edit_grant.is_some(),
         })
         .to_string()
+    }
+}
+
+/// Stores `settings`, or deletes the entry for the defaults, so only sessions
+/// with a choice of their own keep one.
+fn store(key: &[u8], settings: &Settings) -> Result<(), plugin_state::StateError> {
+    let current = plugin_state::get(StateScope::Global, key)?.map(|entry| entry.revision);
+    match current {
+        Some(revision) if *settings == Settings::default() => {
+            plugin_state::delete(StateScope::Global, key, revision)
+        }
+        None if *settings == Settings::default() => Ok(()),
+        _ => plugin_state::put(
+            StateScope::Global,
+            key,
+            current,
+            &serde_json::to_vec(settings).expect("settings serialize"),
+        )
+        .map(drop),
     }
 }
 
@@ -234,7 +299,7 @@ struct Terminal {
 }
 
 impl Plugin for Terminal {
-    async fn activate(_: &CallContext) -> Result<Self, String> {
+    async fn activate(context: &CallContext) -> Result<Self, String> {
         let runner = Runner::from_host();
         let intercepts = has(Capability::AgentRuntime);
         if intercepts {
@@ -263,7 +328,7 @@ impl Plugin for Terminal {
         };
         Ok(Self {
             runner,
-            permissions: Permissions::default(),
+            permissions: Permissions::restore(context.snapshot()?.session_id),
             _command: command,
         })
     }
@@ -271,9 +336,9 @@ impl Plugin for Terminal {
 
 impl Terminal {
     async fn refresh_edit_grant(&self, context: &CallContext) -> Result<(), String> {
-        if self.permissions.edit_grant.borrow().is_some() {
+        if self.permissions.settings.borrow().edit_grant.is_some() {
             let goal = active_goal(context).await?;
-            self.permissions.expire_edit_grant(goal.as_deref());
+            self.permissions.expire_edit_grant(goal.as_deref())?;
         }
         Ok(())
     }
@@ -294,15 +359,7 @@ impl Commands for Terminal {
                 )?),
                 _ => None,
             };
-            if let Some(mode) = change.terminal {
-                self.permissions.select(mode);
-            }
-            if let Some(edits) = change.edits {
-                self.permissions.select_edits(edits);
-            }
-            if change.allow_edits_until_goal_ends.is_some() {
-                self.permissions.edit_grant.replace(goal);
-            }
+            self.permissions.change(change, goal)?;
         }
         self.refresh_edit_grant(context).await?;
         Ok(CommandOutcome::Display(self.permissions.display()))
@@ -343,7 +400,7 @@ impl Terminal {
         else {
             return ai::ToolPreExecutionOutcome::Continue(input);
         };
-        let mode = self.permissions.mode.get();
+        let mode = self.permissions.mode();
         let ask = match mode {
             Mode::Off | Mode::Full => false,
             Mode::Ask | Mode::Auto => match (mode, runner.check(context, &command, mode).await) {
@@ -413,14 +470,20 @@ mimir_plugin_sdk::export!(Terminal, commands, tool_pre_execution, shell_launch);
 mod tests {
     use super::*;
 
+    fn change(json: serde_json::Value) -> Change {
+        serde_json::from_value(json).unwrap()
+    }
+
     #[test]
     fn mode_changes_and_admissions_are_scoped_to_one_activation() {
         let first = Permissions::default();
         let second = Permissions::default();
         first.admit("1".into(), "ls".into(), Mode::Auto);
-        first.select(Mode::Full);
+        first
+            .change(change(serde_json::json!({"terminal":"full"})), None)
+            .unwrap();
         assert_eq!(first.take("1", "ls"), None);
-        assert_eq!(second.mode.get(), Mode::Auto);
+        assert_eq!(second.mode(), Mode::Auto);
         first.admit("2".into(), "pwd".into(), Mode::Full);
         assert_eq!(second.take("2", "pwd"), None);
         assert_eq!(first.take("2", "pwd"), Some(Mode::Full));
@@ -455,7 +518,9 @@ mod tests {
                 _ => panic!("{tool} was intercepted with edits allowed"),
             }
         }
-        permissions.edits.set(Edits::Ask);
+        permissions
+            .change(change(serde_json::json!({"edits":"ask"})), None)
+            .unwrap();
         for tool in EDIT_TOOLS {
             match permissions.review_edit(edit(tool)) {
                 ai::ToolPreExecutionOutcome::Ask(decision) => {
@@ -474,29 +539,38 @@ mod tests {
     #[test]
     fn an_edit_grant_lasts_until_its_goal_is_no_longer_active() {
         let permissions = Permissions::default();
-        permissions.select_edits(Edits::Ask);
-        permissions.edit_grant.replace(Some("goal-1".into()));
-        permissions.expire_edit_grant(Some("goal-1"));
+        let grant = || change(serde_json::json!({"allow_edits_until_goal_ends":true}));
+        permissions
+            .change(change(serde_json::json!({"edits":"ask"})), None)
+            .unwrap();
+        permissions.change(grant(), Some("goal-1".into())).unwrap();
+        permissions.expire_edit_grant(Some("goal-1")).unwrap();
         assert!(matches!(
             permissions.review_edit(edit("edit_file")),
             ai::ToolPreExecutionOutcome::Continue(_)
         ));
-        permissions.expire_edit_grant(None);
+        permissions.expire_edit_grant(None).unwrap();
         assert!(matches!(
             permissions.review_edit(edit("write_file")),
             ai::ToolPreExecutionOutcome::Ask(_)
         ));
 
-        permissions.edit_grant.replace(Some("goal-1".into()));
-        permissions.expire_edit_grant(Some("goal-2"));
+        permissions.change(grant(), Some("goal-1".into())).unwrap();
+        permissions.expire_edit_grant(Some("goal-2")).unwrap();
         assert!(
-            permissions.edit_grant.borrow().is_none(),
+            permissions
+                .display()
+                .contains(r#""allow_edits_until_goal_ends":false"#),
             "a new goal does not inherit the grant"
         );
-        permissions.edit_grant.replace(Some("goal-2".into()));
-        permissions.select_edits(Edits::Ask);
+        permissions.change(grant(), Some("goal-2".into())).unwrap();
+        permissions
+            .change(change(serde_json::json!({"edits":"ask"})), None)
+            .unwrap();
         assert!(
-            permissions.edit_grant.borrow().is_none(),
+            permissions
+                .display()
+                .contains(r#""allow_edits_until_goal_ends":false"#),
             "choosing a setting ends the grant"
         );
     }
