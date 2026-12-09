@@ -15,7 +15,7 @@ sha2 = "0.10"
 futures = "0.3"
 
 [target.'cfg(target_os = "wasi")'.dependencies]
-mimir-plugin-sdk = "=0.16.0"
+mimir-plugin-sdk = "=0.17.0"
 
 [workspace]
 

@@ -51,7 +51,7 @@ Commit, amend, push, opening a pull request, and creating or removing a worktree
 
 ## Build and install
 
-Install Git on the host and the Rust `wasm32-wasip2` target. Package SDK 0.16.0 from Mimir commit `7ee5821a` with the repository's [packaged SDK setup](../../README.md#packaged-sdk-setup). From the repository root, run:
+Install Git on the host and the Rust `wasm32-wasip2` target. Package SDK 0.17.0 from Mimir commit `b3c49f44` with the repository's [packaged SDK setup](../../README.md#packaged-sdk-setup). From the repository root, run:
 
 ```sh
 cargo test --locked --manifest-path plugins/git-workspace/Cargo.toml \
