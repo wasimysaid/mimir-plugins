@@ -21,6 +21,7 @@ const SHELL: &str = "shell";
 const PERMISSIONS: &str = "permissions";
 const EDIT_TOOLS: [&str; 2] = ["edit_file", "write_file"];
 const EDIT_REASON: &str = "Ask before edits is on.";
+const ASK_REASON: &str = "It runs in Studio's sandbox, which confines it to this project.";
 const UNREADABLE: &str =
     "This conversation's saved permissions could not be read, so the defaults are in use.";
 const UNSAVED: &str =
@@ -37,13 +38,28 @@ enum Mode {
 }
 
 impl Mode {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Ask => "ask",
-            Self::Auto => "auto",
-            Self::Off => "off",
-            Self::Full => "full",
+    fn argument(self) -> String {
+        match serde_json::to_value(self) {
+            Ok(serde_json::Value::String(name)) => name,
+            _ => unreachable!("a mode serializes as its name"),
         }
+    }
+}
+
+/// What happens to a shell run, from the terminal mode and, in Ask and Auto,
+/// the runner's check: 0 runs and 10 asks. `None` means the check could not run.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    Run,
+    Ask,
+    Deny,
+}
+
+fn verdict(mode: Mode, check: Option<i32>) -> Verdict {
+    match (mode, check) {
+        (Mode::Off | Mode::Full, _) | (Mode::Ask | Mode::Auto, Some(0)) => Verdict::Run,
+        (Mode::Ask, _) | (Mode::Auto, Some(10)) => Verdict::Ask,
+        (Mode::Auto, _) => Verdict::Deny,
     }
 }
 
@@ -63,22 +79,19 @@ struct Change {
     allow_edits_until_goal_ends: Option<bool>,
 }
 
-#[derive(Deserialize, Default, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-enum ShellAction {
-    #[default]
-    Run,
-    Inspect,
-    Terminate,
-}
-
 /// The part of the native `shell` input this plugin reads.
 #[derive(Deserialize)]
 struct ShellInput {
-    #[serde(default)]
-    action: ShellAction,
+    action: Option<String>,
     #[serde(default)]
     command: String,
+}
+
+impl ShellInput {
+    /// The command of a run. `inspect` and `terminate` start nothing.
+    fn run(self) -> Option<String> {
+        matches!(self.action.as_deref(), None | Some("run")).then_some(self.command)
+    }
 }
 
 struct Runner {
@@ -94,11 +107,20 @@ impl Runner {
         })
     }
 
-    /// The runner's verdict on a command: 0 runs, 10 asks. `None` when it exited
-    /// without a code or could not be started.
-    async fn check(&self, context: &CallContext, command: &str, mode: Mode) -> Option<i32> {
-        let cwd = std::env::current_dir().ok()?;
-        let working_directory = host_paths::to_host(cwd.to_str()?).ok()?;
+    /// The runner's exit code for a command, `None` when it exited without one
+    /// or could not be started, and the start of what it wrote to stderr.
+    async fn check(
+        &self,
+        context: &CallContext,
+        command: &str,
+        mode: Mode,
+    ) -> (Option<i32>, String) {
+        let Some(working_directory) = std::env::current_dir()
+            .ok()
+            .and_then(|cwd| host_paths::to_host(cwd.to_str()?).ok())
+        else {
+            return (None, String::new());
+        };
         let request = serde_json::json!({ "command": command }).to_string();
         let (mut input, reader) = wit_stream::new();
         let running = process::start(
@@ -108,61 +130,75 @@ impl Runner {
                 arguments: vec![
                     "-I".into(),
                     self.script.clone(),
-                    mode.label().into(),
+                    mode.argument(),
                     "check".into(),
                 ],
                 working_directory: Some(working_directory),
                 environment: Vec::new(),
             },
             Some(reader),
-        )
-        .ok()?;
-        let (unsent, (), (), status, stdin_status) = futures::join!(
+        );
+        let Ok(running) = running else {
+            return (None, String::new());
+        };
+        let (unsent, _, stderr, status, stdin_status) = futures::join!(
             async {
                 let remaining = input.write_all(request.into_bytes()).await;
                 drop(input);
                 remaining
             },
-            drain(running.stdout),
-            drain(running.stderr),
+            drain(running.stdout, 0),
+            drain(running.stderr, 1024),
             async { running.completion.await },
             async { running.stdin_completion.await }
         );
+        let stderr = String::from_utf8_lossy(&stderr).trim().to_owned();
         if !unsent.is_empty() || stdin_status.is_err() {
-            return None;
+            return (None, stderr);
         }
-        status.ok()?.code
+        (status.ok().and_then(|status| status.code), stderr)
     }
 
     /// Wraps a launch in `python -I RUNNER MODE exec SESSION ROOT`, followed by
     /// the shell's own argv.
-    fn launcher(&self, mode: Mode, session: ai::Mode) -> Result<ai::ShellLauncher, String> {
-        let root = std::env::current_dir().map_err(|e| e.to_string())?;
-        let root = host_paths::to_host(root.to_str().ok_or("Project path must be UTF-8")?)?;
+    fn launcher(&self, mode: Mode, session: ai::Mode, root: String) -> ai::ShellLauncher {
         let session = match session {
             ai::Mode::Build => "build",
             ai::Mode::Plan => "plan",
         };
-        Ok(ai::ShellLauncher {
+        ai::ShellLauncher {
             program: self.python.clone(),
             arguments: vec![
                 "-I".into(),
                 self.script.clone(),
-                mode.label().into(),
+                mode.argument(),
                 "exec".into(),
                 session.into(),
                 root,
             ],
-        })
+        }
     }
 }
 
-async fn drain(mut output: process::Output) {
+/// Reads `output` to its end and keeps its first `limit` bytes.
+async fn drain(mut output: process::Output, limit: usize) -> Vec<u8> {
+    let mut kept = Vec::new();
     loop {
-        let (state, _) = output.data.read(Vec::with_capacity(1024)).await;
+        let (state, chunk) = output.data.read(Vec::with_capacity(1024)).await;
+        let room = limit - kept.len();
+        kept.extend_from_slice(&chunk[..chunk.len().min(room)]);
         if matches!(state, StreamResult::Dropped) {
-            return;
+            return kept;
         }
+    }
+}
+
+/// `reason`, followed by what Studio's check printed, if anything.
+fn with_check_output(reason: &str, said: &str) -> String {
+    if said.is_empty() {
+        reason.into()
+    } else {
+        format!("{reason} Studio's check said: {said}")
     }
 }
 
@@ -458,34 +494,33 @@ impl Terminal {
         let Some(runner) = self.runner.as_ref() else {
             return ai::ToolPreExecutionOutcome::Continue(input);
         };
-        let Ok(ShellInput {
-            action: ShellAction::Run,
-            command,
-        }) = json::from_wire(input.input.clone())
+        let Some(command) = json::from_wire(input.input.clone())
+            .ok()
+            .and_then(ShellInput::run)
         else {
             return ai::ToolPreExecutionOutcome::Continue(input);
         };
         let mode = self.permissions.mode();
-        let ask = match mode {
-            Mode::Off | Mode::Full => false,
-            Mode::Ask | Mode::Auto => match (mode, runner.check(context, &command, mode).await) {
-                (_, Some(0)) => false,
-                (Mode::Ask, _) | (_, Some(10)) => true,
-                _ => {
-                    return ai::ToolPreExecutionOutcome::Deny(ai::ToolPreExecutionDecision {
-                        value: input,
-                        reason: "Studio could not check this command, so it did not run.".into(),
-                    });
-                }
-            },
+        let (check, said) = match mode {
+            Mode::Ask | Mode::Auto => runner.check(context, &command, mode).await,
+            Mode::Off | Mode::Full => (None, String::new()),
         };
+        let verdict = verdict(mode, check);
+        if verdict == Verdict::Deny {
+            return ai::ToolPreExecutionOutcome::Deny(ai::ToolPreExecutionDecision {
+                value: input,
+                reason: with_check_output(
+                    "Studio could not check this command, so it did not run.",
+                    &said,
+                ),
+            });
+        }
         self.permissions
             .admit(input.tool_call_id.clone(), command, mode);
-        if ask {
+        if verdict == Verdict::Ask {
             ai::ToolPreExecutionOutcome::Ask(ai::ToolPreExecutionDecision {
                 value: input,
-                reason: "It runs in Studio's sandbox and can change files only in this project."
-                    .into(),
+                reason: with_check_output(ASK_REASON, &said),
             })
         } else {
             ai::ToolPreExecutionOutcome::Continue(input)
@@ -525,8 +560,10 @@ impl ShellLaunch for Terminal {
         let mode = self
             .permissions
             .take(&launch.tool_call_id, &launch.command)
-            .ok_or("This command was not checked under the current terminal permissions. Run it again.")?;
-        runner.launcher(mode, launch.mode).map(Some)
+            .ok_or("Studio did not admit this exact command for this call, or its terminal permissions changed. Run it again.")?;
+        let root = std::env::current_dir().map_err(|e| e.to_string())?;
+        let root = host_paths::to_host(root.to_str().ok_or("Project path must be UTF-8")?)?;
+        Ok(Some(runner.launcher(mode, launch.mode, root)))
     }
 }
 
@@ -635,21 +672,22 @@ mod tests {
 
     #[test]
     fn only_a_native_shell_run_needs_an_admission() {
-        let read = |input: serde_json::Value| {
-            let input: ShellInput = json::from_wire(json::encode(input)).unwrap();
-            (input.action == ShellAction::Run).then_some(input.command)
+        let run = |input: serde_json::Value| {
+            json::from_wire::<ShellInput>(json::encode(input))
+                .unwrap()
+                .run()
         };
-        assert_eq!(read(serde_json::json!({"command":"ls"})), Some("ls".into()));
+        assert_eq!(run(serde_json::json!({"command":"ls"})), Some("ls".into()));
         assert_eq!(
-            read(serde_json::json!({"action":"run","command":"pnpm dev","timeout_seconds":600})),
+            run(serde_json::json!({"action":"run","command":"pnpm dev","timeout_seconds":600})),
             Some("pnpm dev".into())
         );
         assert_eq!(
-            read(serde_json::json!({"action":"inspect","session_id":4})),
+            run(serde_json::json!({"action":"inspect","session_id":4})),
             None
         );
         assert_eq!(
-            read(serde_json::json!({"action":"terminate","session_id":4})),
+            run(serde_json::json!({"action":"terminate","session_id":4})),
             None
         );
     }
@@ -660,6 +698,63 @@ mod tests {
         permissions.admit("1".into(), "ls".into(), Mode::Auto);
         assert_eq!(permissions.take("1", "pwd"), None);
         assert_eq!(permissions.take("1", "ls"), None);
+    }
+
+    #[test]
+    fn the_terminal_mode_and_the_check_decide_each_run() {
+        use Verdict::{Ask, Deny, Run};
+        for (mode, outcomes) in [
+            (Mode::Ask, [Run, Ask, Ask, Ask]),
+            (Mode::Auto, [Run, Ask, Deny, Deny]),
+            (Mode::Off, [Run, Run, Run, Run]),
+            (Mode::Full, [Run, Run, Run, Run]),
+        ] {
+            for (check, outcome) in [Some(0), Some(10), Some(125), None]
+                .into_iter()
+                .zip(outcomes)
+            {
+                assert_eq!(
+                    verdict(mode, check),
+                    outcome,
+                    "{mode:?} with check {check:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_check_refusal_reaches_the_reason() {
+        assert_eq!(with_check_output(ASK_REASON, ""), ASK_REASON);
+        assert_eq!(
+            with_check_output(ASK_REASON, "Studio terminal: requires Linux."),
+            format!("{ASK_REASON} Studio's check said: Studio terminal: requires Linux.")
+        );
+    }
+
+    #[test]
+    fn launches_name_the_mode_the_session_mode_and_the_checkout() {
+        let runner = Runner {
+            python: "/studio/python".into(),
+            script: "/studio/runner.py".into(),
+        };
+        for (mode, session, expected) in [
+            (Mode::Auto, ai::Mode::Build, ["auto", "build"]),
+            (Mode::Full, ai::Mode::Plan, ["full", "plan"]),
+        ] {
+            let launcher = runner.launcher(mode, session, "/work/project".into());
+            assert_eq!(launcher.program, "/studio/python");
+            assert_eq!(
+                launcher.arguments,
+                [
+                    "-I",
+                    "/studio/runner.py",
+                    expected[0],
+                    "exec",
+                    expected[1],
+                    "/work/project"
+                ]
+            );
+        }
     }
 
     fn display(permissions: &Permissions) -> serde_json::Value {
