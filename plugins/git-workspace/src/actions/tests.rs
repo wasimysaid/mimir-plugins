@@ -46,7 +46,7 @@ fn commit_and_amend_record_every_change_in_the_log() {
     let path = dir.path();
     assert_eq!(
         act(path, json!({"op":"capabilities"})),
-        json!({"ok":true,"commit":false,"amend":true,"push":false})
+        json!({"ok":true,"commit":false,"amend":true,"push":false,"pull_request":false})
     );
     assert_eq!(
         act(path, json!({"op":"commit","title":"Empty"}))["code"],
@@ -111,7 +111,7 @@ fn commits_need_a_branch_a_title_and_no_conflicts() {
     git(path, &["checkout", "-q", "--detach"]);
     assert_eq!(
         act(path, json!({"op":"capabilities"})),
-        json!({"ok":true,"commit":false,"amend":false,"push":false})
+        json!({"ok":true,"commit":false,"amend":false,"push":false,"pull_request":false})
     );
     assert_eq!(
         act(path, json!({"op":"commit","title":"Detached"}))["code"],
@@ -173,4 +173,49 @@ fn push_publishes_the_branch_and_never_forces() {
     git(path, &["commit", "-q", "--allow-empty", "-m", "local"]);
     assert_eq!(act(path, json!({"op":"push"}))["code"], "push_rejected");
     assert_eq!(git(remote.path(), &["rev-parse", "main"]), elsewhere);
+}
+
+#[test]
+fn pull_requests_need_a_github_cli_remote() {
+    for (url, repository) in [
+        (
+            "git@github.com:owner/repo.git",
+            Some("github.com/owner/repo"),
+        ),
+        (
+            "https://github.com/owner/repo",
+            Some("github.com/owner/repo"),
+        ),
+        (
+            "ssh://git@ghe.example:2222/team/app.git",
+            Some("ghe.example/team/app"),
+        ),
+        (
+            "https://user@ghe.example/team/app/",
+            Some("ghe.example/team/app"),
+        ),
+        ("/srv/git/repo.git", None),
+        ("file:///srv/git/repo.git", None),
+        ("https://gitlab.example/group/sub/repo.git", None),
+    ] {
+        assert_eq!(gh_repository(url).as_deref(), repository, "{url}");
+    }
+
+    let dir = repo();
+    let path = dir.path();
+    let remote = TempDir::new().unwrap();
+    git(remote.path(), &["init", "-q", "--bare", "-b", "main"]);
+    git(
+        path,
+        &["remote", "add", "origin", remote.path().to_str().unwrap()],
+    );
+    git(path, &["checkout", "-q", "-b", "feature"]);
+    assert_eq!(
+        act(path, json!({"op":"capabilities"}))["pull_request"],
+        false
+    );
+    assert_eq!(
+        act(path, json!({"op":"pull_request","title":"Feature"}))["code"],
+        "pull_request_unavailable"
+    );
 }

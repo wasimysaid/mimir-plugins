@@ -1,4 +1,4 @@
-use crate::{GIT_OPTIONS, GitOutput};
+use crate::GitOutput;
 use mimir_plugin_sdk::{
     CallContext, Commands, Plugin,
     exports::human_command_handler::{CommandOutcome, CommandRequest},
@@ -29,8 +29,9 @@ async fn drain(mut output: process::Output, limit: usize) -> Result<(Vec<u8>, bo
 }
 
 impl Git<'_> {
-    pub(crate) async fn run(
+    pub(crate) async fn exec(
         self,
+        program: &str,
         cwd: &str,
         args: &[&str],
         limit: usize,
@@ -38,21 +39,19 @@ impl Git<'_> {
         let proc = process::start(
             self.0,
             &process::StartOptions {
-                program: "git".into(),
-                arguments: GIT_OPTIONS
-                    .iter()
-                    .chain(args)
-                    .map(|arg| (*arg).to_owned())
-                    .collect(),
+                program: program.into(),
+                arguments: args.iter().map(|arg| (*arg).to_owned()).collect(),
                 working_directory: Some(cwd.into()),
-                environment: vec![process::EnvironmentVariable {
-                    name: "GIT_TERMINAL_PROMPT".into(),
-                    value: "0".into(),
-                }],
+                environment: [("GIT_TERMINAL_PROMPT", "0"), ("GH_PROMPT_DISABLED", "1")]
+                    .map(|(name, value)| process::EnvironmentVariable {
+                        name: name.into(),
+                        value: value.into(),
+                    })
+                    .into(),
             },
             None,
         )
-        .map_err(|e| format!("Could not start Git: {e:?}"))?;
+        .map_err(|e| format!("Could not start {program}: {e:?}"))?;
         let (stdout, stderr, status) = futures::join!(
             drain(proc.stdout, limit),
             drain(proc.stderr, limit),

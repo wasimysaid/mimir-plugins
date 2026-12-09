@@ -25,9 +25,14 @@ struct Git<'a>(std::marker::PhantomData<&'a ()>);
 
 #[cfg(test)]
 impl Git<'_> {
-    async fn run(self, cwd: &str, args: &[&str], limit: usize) -> Result<GitOutput, String> {
-        let out = std::process::Command::new("git")
-            .args(GIT_OPTIONS)
+    async fn exec(
+        self,
+        program: &str,
+        cwd: &str,
+        args: &[&str],
+        limit: usize,
+    ) -> Result<GitOutput, String> {
+        let out = std::process::Command::new(program)
             .args(args)
             .current_dir(cwd)
             .output()
@@ -39,6 +44,14 @@ impl Git<'_> {
             stderr: out.stderr.into_iter().take(limit).collect(),
             truncated,
         })
+    }
+}
+
+#[cfg(any(target_os = "wasi", test))]
+impl Git<'_> {
+    async fn run(self, cwd: &str, args: &[&str], limit: usize) -> Result<GitOutput, String> {
+        let args: Vec<_> = GIT_OPTIONS.iter().chain(args).copied().collect();
+        self.exec("git", cwd, &args, limit).await
     }
 }
 
@@ -58,7 +71,7 @@ const GIT_OPTIONS: &[&str] = &[
 enum Request {
     Workspace(workspace::Request),
     Review(diff::Request),
-    Action(actions::Request),
+    Action(actions::Action),
 }
 
 #[cfg(any(target_os = "wasi", test))]

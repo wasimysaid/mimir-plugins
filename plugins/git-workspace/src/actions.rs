@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Request {
+pub enum Action {
     Capabilities {},
     Commit {
         title: String,
@@ -17,6 +17,11 @@ pub enum Request {
         body: String,
     },
     Push {},
+    PullRequest {
+        title: String,
+        #[serde(default)]
+        body: String,
+    },
 }
 
 pub struct Failure {
@@ -46,12 +51,13 @@ impl From<String> for Failure {
     }
 }
 
-pub async fn dispatch(git: Git<'_>, cwd: &str, request: Request) -> Value {
-    let outcome = match request {
-        Request::Capabilities {} => capabilities(git, cwd).await,
-        Request::Commit { title, body } => commit(git, cwd, &title, &body, false).await,
-        Request::Amend { title, body } => commit(git, cwd, &title, &body, true).await,
-        Request::Push {} => push(git, cwd).await,
+pub async fn dispatch(git: Git<'_>, cwd: &str, action: Action) -> Value {
+    let outcome = match action {
+        Action::Capabilities {} => capabilities(git, cwd).await,
+        Action::Commit { title, body } => commit(git, cwd, &title, &body, false).await,
+        Action::Amend { title, body } => commit(git, cwd, &title, &body, true).await,
+        Action::Push {} => push(git, cwd).await,
+        Action::PullRequest { title, body } => pull_request(git, cwd, &title, &body).await,
     };
     match outcome {
         Ok(mut value) => {
@@ -170,21 +176,97 @@ async fn push_remote(git: Git<'_>, cwd: &str, branch: &str) -> Result<Option<Str
     })
 }
 
+/// The `host/owner/repo` name the GitHub CLI uses for a remote URL.
+fn gh_repository(url: &str) -> Option<String> {
+    let (authority, path) = match url.split_once("://") {
+        Some((_, rest)) => rest.split_once('/')?,
+        None => url
+            .split_once(':')
+            .filter(|(host, _)| !host.contains('/'))?,
+    };
+    let host = authority.rsplit('@').next()?.split(':').next()?;
+    let path = path.trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let mut parts = path.split('/');
+    let valid = !host.is_empty()
+        && parts.next().is_some_and(|owner| !owner.is_empty())
+        && parts.next().is_some_and(|name| !name.is_empty())
+        && parts.next().is_none();
+    valid.then(|| format!("{host}/{path}"))
+}
+
+struct PullRequestTarget {
+    remote: String,
+    repository: String,
+    base: String,
+}
+
+/// A pull request needs a remote the GitHub CLI is signed in to, and a known
+/// base: the branch a workspace started from, else the remote's default branch.
+async fn pull_request_target(
+    git: Git<'_>,
+    cwd: &str,
+    branch: &str,
+) -> Result<Option<PullRequestTarget>, Failure> {
+    let Some(remote) = push_remote(git, cwd, branch).await? else {
+        return Ok(None);
+    };
+    let url = config(git, cwd, &format!("remote.{remote}.url")).await?;
+    let Some(repository) = url.as_deref().and_then(gh_repository) else {
+        return Ok(None);
+    };
+    let base = match workspace::inspect(git, cwd).await?.base_branch {
+        Some(base) => Some(base),
+        None => {
+            let out = git
+                .run(
+                    cwd,
+                    &[
+                        "symbolic-ref",
+                        "--quiet",
+                        &format!("refs/remotes/{remote}/HEAD"),
+                    ],
+                    1024,
+                )
+                .await?;
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .strip_prefix(&format!("refs/remotes/{remote}/"))
+                .map(String::from)
+        }
+    };
+    let Some(base) = base.filter(|base| base != branch) else {
+        return Ok(None);
+    };
+    let host = repository.split('/').next().unwrap_or_default();
+    // A zero output limit keeps the printed token out of memory.
+    let signed_in = git
+        .exec("gh", cwd, &["auth", "token", "--hostname", host], 0)
+        .await
+        .is_ok_and(|out| out.code == 0);
+    Ok(signed_in.then_some(PullRequestTarget {
+        remote,
+        repository,
+        base,
+    }))
+}
+
 async fn capabilities(git: Git<'_>, cwd: &str) -> Result<Value, Failure> {
     let status = status(git, cwd).await?;
     let branch = status.branch.as_deref().filter(|_| !status.conflicted);
-    let amend = match branch {
-        Some(branch) if status.has_commit => amendable(git, cwd, branch).await?,
-        _ => false,
-    };
-    let push = match branch {
-        Some(branch) if status.has_commit => push_remote(git, cwd, branch).await?.is_some(),
-        _ => false,
+    let (amend, push, pull_request) = match branch {
+        Some(branch) if status.has_commit => (
+            amendable(git, cwd, branch).await?,
+            push_remote(git, cwd, branch).await?.is_some(),
+            pull_request_target(git, cwd, branch).await?.is_some(),
+        ),
+        _ => (false, false, false),
     };
     Ok(json!({
         "commit": branch.is_some() && status.changed,
         "amend": amend,
         "push": push,
+        "pull_request": pull_request,
     }))
 }
 
@@ -195,12 +277,7 @@ async fn commit(
     body: &str,
     amend: bool,
 ) -> Result<Value, Failure> {
-    if title.trim().is_empty() || title.contains('\n') {
-        return Err(Failure::new(
-            "invalid_request",
-            "Write a one-line commit title.",
-        ));
-    }
+    check_title(title)?;
     let status = status(git, cwd).await?;
     let branch = status
         .branch
@@ -246,6 +323,13 @@ async fn commit(
     Ok(json!({"branch": branch, "head": head}))
 }
 
+fn check_title(title: &str) -> Result<(), Failure> {
+    if title.trim().is_empty() || title.contains('\n') {
+        return Err(Failure::new("invalid_request", "Write a one-line title."));
+    }
+    Ok(())
+}
+
 /// Pushes the branch to the same name on its remote, never forcing.
 async fn push(git: Git<'_>, cwd: &str) -> Result<Value, Failure> {
     let status = status(git, cwd).await?;
@@ -282,6 +366,61 @@ async fn push(git: Git<'_>, cwd: &str) -> Result<Value, Failure> {
         );
     }
     Ok(json!({"branch": branch, "remote": remote}))
+}
+
+async fn pull_request(git: Git<'_>, cwd: &str, title: &str, body: &str) -> Result<Value, Failure> {
+    check_title(title)?;
+    let branch = status(git, cwd).await?.branch.ok_or_else(|| {
+        Failure::new(
+            "detached_head",
+            "Switch to a branch before opening a pull request.",
+        )
+    })?;
+    let target = pull_request_target(git, cwd, &branch).await?.ok_or_else(|| {
+        Failure::new(
+            "pull_request_unavailable",
+            "Opening a pull request needs a remote the GitHub CLI is signed in to and a base branch.",
+        )
+    })?;
+    let pushed = workspace::rev(
+        git,
+        cwd,
+        &format!("refs/remotes/{}/{branch}", target.remote),
+    )
+    .await?;
+    if pushed.is_none() || pushed != workspace::rev(git, cwd, "HEAD").await? {
+        return Err(Failure::new(
+            "not_pushed",
+            "Push the branch before opening a pull request.",
+        ));
+    }
+    let args = [
+        "pr",
+        "create",
+        "--repo",
+        &target.repository,
+        "--base",
+        &target.base,
+        "--head",
+        &branch,
+        "--title",
+        title,
+        "--body",
+        body,
+    ];
+    let out = git.exec("gh", cwd, &args, 16 * 1024).await?;
+    if out.code != 0 {
+        return Err(Failure::git(
+            "pull_request_failed",
+            "The GitHub CLI could not open the pull request",
+            &out,
+        ));
+    }
+    let url = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .rfind(|line| !line.trim().is_empty())
+        .map(|line| line.trim().to_owned());
+    Ok(json!({"url": url, "base": target.base}))
 }
 
 #[cfg(test)]

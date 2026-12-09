@@ -53,13 +53,14 @@ These requests act on the invoking checkout. They are user actions: the plugin r
 
 | Request | Result |
 | --- | --- |
-| `{"op":"capabilities"}` | Booleans for each action that would succeed now: `commit` (on a branch, with changes and no conflicts), `amend` (no other branch, tag, remote branch or workspace base holds the last commit, so no force-push is needed) and `push` (on a branch with a push remote). |
+| `{"op":"capabilities"}` | Booleans for each action that would succeed now: `commit` (on a branch, with changes and no conflicts), `amend` (no other branch, tag, remote branch or workspace base holds the last commit, so no force-push is needed), `push` (on a branch with a push remote) and `pull_request` (see below). |
 | `{"op":"commit","title":"...","body":"..."}` | Stages every change, including untracked files, and commits. Returns `branch` and the new `head`. |
 | `{"op":"amend","title":"...","body":"..."}` | Stages every change and replaces the last commit and its message. |
 
 | `{"op":"push"}` | Pushes the branch to the same branch name on its push remote and sets the upstream when there is none. Returns `branch` and `remote`. It never forces: a remote with newer commits returns `push_rejected`. |
+| `{"op":"pull_request","title":"...","body":"..."}` | Opens a pull request from the pushed branch with the GitHub CLI and returns its `url` and `base`. Push first: a branch whose remote copy differs from HEAD returns `not_pushed`. |
 
-The push remote follows Git's `branch.<name>.pushRemote`, `remote.pushDefault` and `branch.<name>.remote` settings, then `origin`, then a repository's only remote. Commit hooks run as usual. A hook or Git failure returns `commit_failed` with Git's own message.
+The push remote follows Git's `branch.<name>.pushRemote`, `remote.pushDefault` and `branch.<name>.remote` settings, then `origin`, then a repository's only remote. A pull request is available when `gh` is installed and signed in to the push remote's host, and the base is known: the branch a plugin worktree started from, otherwise the remote's default branch (`refs/remotes/<remote>/HEAD`). Commit hooks run as usual. A hook or Git failure returns `commit_failed` with Git's own message.
 
 ## Build and install
 
