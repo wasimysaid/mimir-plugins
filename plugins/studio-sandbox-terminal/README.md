@@ -11,9 +11,9 @@ This optional headless Mimir plugin gives each Studio Coding conversation a fore
 
 The terminal runs in Mimir Build mode. In Plan mode use the read-only project tools. Choosing Full access does not change the session from Plan to Build.
 
-The permission mode belongs to the live session activation. Closing and reopening that activation resets the mode to `auto`. A browser refresh attached to the same live session preserves it. The human command `/terminal-permissions` reads or sets the mode while the session is idle. The read-only `/terminal-permissions-status` also works during a run. Both display the effective mode as plain text.
+The permissions belong to the live session activation. Closing and reopening that activation resets the terminal mode to `auto`. A browser refresh attached to the same live session preserves it. The human command `/permissions` reads the permissions with an empty argument and changes them with a JSON argument such as `{"terminal":"ask"}`, including during a run. A change applies to the next tool call: a command admitted under the previous mode must be submitted again. The command displays the effective permissions as JSON, for example `{"terminal":"auto"}`.
 
-Install the plugin in the agent directory for a local, single-owner Studio. Headless Mimir sessions that share the directory also load it. Without Studio's trusted helper, the replacement refuses shell calls and omits its permission commands. The TUI, native file tools and other plugins keep their own policies.
+Install the plugin in the agent directory for a local, single-owner Studio. Headless Mimir sessions that share the directory also load it. Without Studio's trusted helper, the replacement refuses shell calls and omits its permissions command. The TUI, native file tools and other plugins keep their own policies.
 
 Studio supplies the absolute helper filename in `UNSLOTH_CODING_SANDBOX_RUNNER` and the interpreter in `UNSLOTH_CODING_SANDBOX_PYTHON`. The plugin invokes `python -I HELPER MODE check|run` with the command on stdin as JSON. An `auto check` returns exit code 0 to run, 10 to ask, or another code to deny. A check produces no tool output. Each execution runs in the conversation checkout for up to 120 seconds and retains up to 32 KiB per output stream.
 

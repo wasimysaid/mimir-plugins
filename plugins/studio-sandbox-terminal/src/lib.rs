@@ -18,13 +18,13 @@ use mimir_plugin_sdk::{
 use serde::{Deserialize, Serialize};
 
 const NAME: &str = "shell";
-const SET_MODE: &str = "terminal-permissions";
-const GET_MODE: &str = "terminal-permissions-status";
+const PERMISSIONS: &str = "permissions";
 const OUTPUT_LIMIT: usize = 32 * 1024;
 const SUMMARY: &str =
     "Run a foreground terminal command from the current Studio project in Build mode.";
 
-#[derive(Copy, Clone, Default, PartialEq, Eq, Debug)]
+#[derive(Copy, Clone, Default, PartialEq, Eq, Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
 enum Mode {
     Ask,
     #[default]
@@ -42,22 +42,18 @@ impl Mode {
             Self::Full => "full",
         }
     }
-
-    fn parse(value: &str) -> Result<Self, String> {
-        match value {
-            "ask" => Ok(Self::Ask),
-            "auto" => Ok(Self::Auto),
-            "off" => Ok(Self::Off),
-            "full" => Ok(Self::Full),
-            _ => Err("Choose ask, auto, off, or full.".into()),
-        }
-    }
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
     command: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Change {
+    terminal: Option<Mode>,
 }
 
 struct Runner {
@@ -241,7 +237,7 @@ struct Terminal {
     runner: Option<Runner>,
     permissions: Permissions,
     _tool: Option<tool_catalog::Registration>,
-    _commands: Vec<human_commands::Registration>,
+    _command: Option<human_commands::Registration>,
 }
 
 impl Plugin for Terminal {
@@ -282,37 +278,26 @@ impl Plugin for Terminal {
         } else {
             None
         };
-        let mut commands = Vec::new();
-        if registration.is_some() && runner.is_some() && has(Capability::HumanCommands) {
-            for (name, description, argument, availability) in [
-                (
-                    SET_MODE,
-                    "Choose the permission level for this conversation's Studio terminal",
-                    human_commands::Argument::Optional("ask | auto | off | full".into()),
-                    human_commands::Availability::IdleOnly,
-                ),
-                (
-                    GET_MODE,
-                    "Show this conversation's Studio terminal permission level",
-                    human_commands::Argument::None,
-                    human_commands::Availability::Any,
-                ),
-            ] {
-                commands.push(human_commands::add(&human_commands::Descriptor {
-                    name: name.into(),
-                    description: description.into(),
-                    argument,
-                    availability,
+        let command =
+            if registration.is_some() && runner.is_some() && has(Capability::HumanCommands) {
+                Some(human_commands::add(&human_commands::Descriptor {
+                    name: PERMISSIONS.into(),
+                    description: "Show or choose this conversation's Studio permissions".into(),
+                    argument: human_commands::Argument::Optional(
+                        r#"{"terminal":"ask|auto|off|full"}"#.into(),
+                    ),
+                    availability: human_commands::Availability::Any,
                     aliases: Vec::new(),
                     order: 0,
-                })?);
-            }
-        }
+                })?)
+            } else {
+                None
+            };
         Ok(Self {
             runner,
             permissions: Permissions::default(),
             _tool: registration,
-            _commands: commands,
+            _command: command,
         })
     }
 }
@@ -323,13 +308,15 @@ impl Commands for Terminal {
         _: &CallContext,
         request: CommandRequest,
     ) -> Result<CommandOutcome, String> {
-        match (request.name.as_str(), request.tail.as_str()) {
-            (GET_MODE | SET_MODE, "") => {}
-            (SET_MODE, mode) => self.permissions.select(Mode::parse(mode)?),
-            _ => return Err("Unknown terminal permissions command.".into()),
+        if !request.tail.trim().is_empty() {
+            let change: Change = serde_json::from_str(&request.tail)
+                .map_err(|e| format!("Invalid permissions change: {e}"))?;
+            if let Some(mode) = change.terminal {
+                self.permissions.select(mode);
+            }
         }
         Ok(CommandOutcome::Display(
-            self.permissions.mode.get().label().into(),
+            serde_json::json!({"terminal": self.permissions.mode.get().label()}).to_string(),
         ))
     }
 }
