@@ -404,7 +404,7 @@ fn removing_a_worktree_refuses_uncommitted_changes_unless_discarded() {
     let removed = act(&source, json!({"op":"remove","id":"dirty","discard":true}));
     assert_eq!(
         removed,
-        json!({"ok":true,"checkout":checkout.to_str().unwrap()})
+        json!({"ok":true,"checkout":checkout.to_str().unwrap(),"unreferenced_head":null})
     );
     assert!(!checkout.exists());
     assert_eq!(
@@ -426,5 +426,36 @@ fn removing_a_worktree_refuses_uncommitted_changes_unless_discarded() {
     assert_eq!(
         act(&source, json!({"op":"remove","id":"../clean"}))["code"],
         "invalid_request"
+    );
+
+    let detached = create("detached");
+    git(&detached, &["checkout", "-q", "--detach"]);
+    let held = git(&detached, &["rev-parse", "HEAD"]);
+    git(
+        &detached,
+        &[
+            "-c",
+            "user.name=F",
+            "-c",
+            "user.email=f@x",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "loose",
+        ],
+    );
+    let loose = git(&detached, &["rev-parse", "HEAD"]);
+    let removed = act(&source, json!({"op":"remove","id":"detached"}));
+    assert_eq!(removed["ok"], true);
+    assert_eq!(removed["unreferenced_head"], loose.trim());
+    assert_ne!(loose, held);
+
+    let held_elsewhere = create("held");
+    git(&held_elsewhere, &["checkout", "-q", "--detach"]);
+    assert_eq!(
+        act(&source, json!({"op":"remove","id":"held"}))["unreferenced_head"],
+        json!(null),
+        "the branch still holds a detached worktree's commit"
     );
 }

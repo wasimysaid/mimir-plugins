@@ -484,7 +484,7 @@ async fn pull_request(git: Git<'_>, cwd: &str, title: &str, body: &str) -> Resul
     Ok(json!({"url": url, "base": target.base}))
 }
 
-/// Removes a plugin-created worktree. Its branch and commits stay.
+/// Removes a plugin-created worktree. Its branch and that branch's commits stay.
 async fn remove(git: Git<'_>, cwd: &str, id: &str, discard: bool) -> Result<Value, Failure> {
     if !workspace::valid_id(id) {
         return Err(Failure::new("invalid_request", "Unknown workspace ID."));
@@ -499,7 +499,7 @@ async fn remove(git: Git<'_>, cwd: &str, id: &str, discard: bool) -> Result<Valu
         .to_str()
         .ok_or_else(|| Failure::new("failed", "The worktree path is not UTF-8."))?;
     let Some(entry) = entries.iter().find(|entry| entry.path == path) else {
-        return Ok(json!({"checkout": path}));
+        return Ok(json!({"checkout": path, "unreferenced_head": null}));
     };
     if workspace::rev(git, cwd, &workspace::base_ref(id))
         .await?
@@ -522,6 +522,19 @@ async fn remove(git: Git<'_>, cwd: &str, id: &str, discard: bool) -> Result<Valu
             "The worktree has uncommitted changes. Commit them first or choose to discard them.",
         ));
     }
+    let unreferenced_head = match (&entry.branch, &entry.head) {
+        (None, Some(head)) => {
+            let out = git
+                .run(
+                    cwd,
+                    &["for-each-ref", "--count=1", "--contains", head],
+                    4096,
+                )
+                .await?;
+            (out.code == 0 && out.stdout.is_empty()).then_some(head)
+        }
+        _ => None,
+    };
     let mut args = vec!["worktree", "remove"];
     if discard {
         args.push("--force");
@@ -535,7 +548,7 @@ async fn remove(git: Git<'_>, cwd: &str, id: &str, discard: bool) -> Result<Valu
             &out,
         ));
     }
-    Ok(json!({"checkout": path}))
+    Ok(json!({"checkout": path, "unreferenced_head": unreferenced_head}))
 }
 
 #[cfg(test)]

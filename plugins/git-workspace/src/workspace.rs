@@ -84,8 +84,8 @@ fn line(raw: &[u8]) -> Result<&str, String> {
 
 pub(crate) struct Checkout {
     pub path: String,
-    head: Option<String>,
-    branch: Option<String>,
+    pub head: Option<String>,
+    pub branch: Option<String>,
     pub missing: bool,
     pub locked: bool,
 }
