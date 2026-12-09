@@ -306,7 +306,7 @@ async fn commit(
             "There are no changes to commit.",
         ));
     }
-    let add = git.run(cwd, &["add", "--all"], 8192).await?;
+    let add = git.act(cwd, &["add", "--all"], 8192).await?;
     if add.code != 0 {
         return Err(Failure::git(
             "commit_failed",
@@ -321,7 +321,7 @@ async fn commit(
     if amend {
         args.push("--amend");
     }
-    let out = git.run(cwd, &args, 16 * 1024).await?;
+    let out = git.act(cwd, &args, 16 * 1024).await?;
     if out.code != 0 {
         return Err(Failure::git("commit_failed", "Git could not commit", &out));
     }
@@ -354,7 +354,7 @@ async fn push(git: Git<'_>, cwd: &str) -> Result<Value, Failure> {
         args.push("--set-upstream");
     }
     args.extend(["--", &remote, &refspec]);
-    let out = git.run(cwd, &args, 64 * 1024).await?;
+    let out = git.act(cwd, &args, 64 * 1024).await?;
     if out.code != 0 {
         return Err(
             if out
@@ -472,7 +472,7 @@ async fn remove(git: Git<'_>, cwd: &str, id: &str, discard: bool) -> Result<Valu
         args.push("--force");
     }
     args.extend(["--", path]);
-    let out = git.run(primary, &args, 8192).await?;
+    let out = git.act(primary, &args, 8192).await?;
     if out.code != 0 {
         return Err(Failure::git(
             "remove_failed",

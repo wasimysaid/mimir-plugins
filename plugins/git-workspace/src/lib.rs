@@ -49,8 +49,29 @@ impl Git<'_> {
 
 #[cfg(any(target_os = "wasi", test))]
 impl Git<'_> {
+    /// A read the plugin makes on its own, for example while a frontend polls.
     async fn run(self, cwd: &str, args: &[&str], limit: usize) -> Result<GitOutput, String> {
-        let args: Vec<_> = GIT_OPTIONS.iter().chain(args).copied().collect();
+        self.git(cwd, READ_OPTIONS, args, limit).await
+    }
+
+    /// The person's own action, with the repository's hooks, filters and helpers.
+    async fn act(self, cwd: &str, args: &[&str], limit: usize) -> Result<GitOutput, String> {
+        self.git(cwd, &[], args, limit).await
+    }
+
+    async fn git(
+        self,
+        cwd: &str,
+        options: &[&str],
+        args: &[&str],
+        limit: usize,
+    ) -> Result<GitOutput, String> {
+        let args: Vec<_> = GIT_OPTIONS
+            .iter()
+            .chain(options)
+            .chain(args)
+            .copied()
+            .collect();
         self.exec("git", cwd, &args, limit).await
     }
 }
@@ -63,6 +84,19 @@ const GIT_OPTIONS: &[&str] = &[
     "core.quotepath=false",
     "-c",
     "color.ui=false",
+];
+
+/// None of these changes what a read reports. The fsmonitor only tells Git
+/// which files it may skip checking, a read starts no hook except
+/// `post-index-change` when it refreshes the index, and that refresh only
+/// saves later commands some checking.
+#[cfg(any(target_os = "wasi", test))]
+const READ_OPTIONS: &[&str] = &[
+    "--no-optional-locks",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
 ];
 
 #[cfg(any(target_os = "wasi", test))]
@@ -97,6 +131,9 @@ async fn command(git: Git<'_>, cwd: &str, tail: &str) -> Result<String, String> 
     }
     Ok(response)
 }
+
+#[cfg(test)]
+mod read_tests;
 
 #[cfg(test)]
 mod tests {

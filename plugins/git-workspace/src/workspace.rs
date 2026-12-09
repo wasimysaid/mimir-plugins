@@ -220,14 +220,14 @@ async fn create(git: Git<'_>, cwd: &str, id: &str) -> Result<Workspace, String> 
         // An empty old value makes the first creation win even when two callers
         // observe different commits. On retry, always use the retained base.
         let claim = git
-            .run(cwd, &["update-ref", &reference, &source, ""], 4096)
+            .act(cwd, &["update-ref", &reference, &source, ""], 4096)
             .await?;
         base = if claim.code == 0 {
             let head = git
                 .run(cwd, &["symbolic-ref", "--quiet", "HEAD"], 1024)
                 .await?;
             if let Some(branch) = line(&head.stdout)?.strip_prefix("refs/heads/") {
-                git.run(cwd, &["config", &base_branch_key(id), branch], 1024)
+                git.act(cwd, &["config", &base_branch_key(id), branch], 1024)
                     .await?;
             }
             Some(source)
@@ -248,7 +248,7 @@ async fn create(git: Git<'_>, cwd: &str, id: &str) -> Result<Workspace, String> 
                     .into(),
             ),
         };
-    let out = git.run(cwd, &args, 8192).await?;
+    let out = git.act(cwd, &args, 8192).await?;
     if out.code != 0
         && !checkouts(git, cwd)
             .await?

@@ -41,6 +41,14 @@ Commit, amend, push and pull request act on the invoking checkout. Remove acts o
 
 The push remote follows Git's `branch.<name>.pushRemote`, `remote.pushDefault` and `branch.<name>.remote` settings, then `origin`, then a repository's only remote. A pull request is available when `gh` is installed and signed in to the push remote's host, and the base is known: the branch a plugin worktree started from, otherwise the remote's default branch (`refs/remotes/<remote>/HEAD`). Commit hooks run as usual. A hook or Git failure returns `commit_failed` with Git's own message.
 
+## Programs Git starts
+
+The plugin runs Git on the machine running Mimir, outside any sandbox Mimir's shell runs in. A repository's settings can name programs Git starts: hooks, a filesystem monitor, clean and smudge filters, diff drivers, credential helpers, an SSH command and a signing program. Anyone who can write the repository's `.git` directory, a `.gitattributes` file or a nested repository chooses them. That includes an agent whose shell is sandboxed but may write the project.
+
+Reads are `inspect`, `changes`, `patch`, `capabilities` and the checks before each action. They run Git with `--no-optional-locks`, `core.fsmonitor=false` and `core.hooksPath=/dev/null`. None of these changes what a read reports. They keep a read from starting the repository's filesystem monitor or any hook, including hooks configured with `hook.<name>.command`, and from rewriting the index. Reads also never start external diff drivers or text conversions. A read still runs the clean filters that the repository's settings and attributes name, also those of a nested repository Git checks as a submodule. Switching filters off would show every filtered file, a Git LFS file for example, as changed.
+
+Commit, amend, push, opening a pull request, and creating or removing a worktree are the person's actions. Git runs them with every hook, filter and helper the repository configures, as `git commit` or `git push` would in a terminal. An agent that can write the project can change what they run.
+
 ## Build and install
 
 Install Git on the host and the Rust `wasm32-wasip2` target. Package SDK 0.16.0 from Mimir commit `7ee5821a` with the repository's [packaged SDK setup](../../README.md#packaged-sdk-setup). From the repository root, run:
