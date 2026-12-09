@@ -46,7 +46,7 @@ fn commit_and_amend_record_every_change_in_the_log() {
     let path = dir.path();
     assert_eq!(
         act(path, json!({"op":"capabilities"})),
-        json!({"ok":true,"commit":false,"amend":true})
+        json!({"ok":true,"commit":false,"amend":true,"push":false})
     );
     assert_eq!(
         act(path, json!({"op":"commit","title":"Empty"}))["code"],
@@ -111,10 +111,66 @@ fn commits_need_a_branch_a_title_and_no_conflicts() {
     git(path, &["checkout", "-q", "--detach"]);
     assert_eq!(
         act(path, json!({"op":"capabilities"})),
-        json!({"ok":true,"commit":false,"amend":false})
+        json!({"ok":true,"commit":false,"amend":false,"push":false})
     );
     assert_eq!(
         act(path, json!({"op":"commit","title":"Detached"}))["code"],
         "detached_head"
     );
+}
+
+#[test]
+fn push_publishes_the_branch_and_never_forces() {
+    let dir = repo();
+    let path = dir.path();
+    assert_eq!(act(path, json!({"op":"capabilities"}))["push"], false);
+    assert_eq!(act(path, json!({"op":"push"}))["code"], "no_remote");
+
+    let remote = TempDir::new().unwrap();
+    git(remote.path(), &["init", "-q", "--bare", "-b", "main"]);
+    git(
+        path,
+        &["remote", "add", "origin", remote.path().to_str().unwrap()],
+    );
+    assert_eq!(act(path, json!({"op":"capabilities"}))["push"], true);
+    assert_eq!(
+        act(path, json!({"op":"push"})),
+        json!({"ok":true,"branch":"main","remote":"origin"})
+    );
+    let local = git(path, &["rev-parse", "HEAD"]);
+    assert_eq!(git(remote.path(), &["rev-parse", "main"]), local);
+    assert_eq!(
+        git(path, &["rev-parse", "--abbrev-ref", "main@{upstream}"]).trim(),
+        "origin/main"
+    );
+    assert_eq!(
+        act(path, json!({"op":"capabilities"}))["amend"],
+        false,
+        "a pushed commit cannot be amended without a force-push"
+    );
+
+    let other = TempDir::new().unwrap();
+    git(
+        other.path(),
+        &["clone", "-q", remote.path().to_str().unwrap(), "."],
+    );
+    git(
+        other.path(),
+        &[
+            "-c",
+            "user.name=Other",
+            "-c",
+            "user.email=other@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "elsewhere",
+        ],
+    );
+    git(other.path(), &["push", "-q", "origin", "main"]);
+    let elsewhere = git(other.path(), &["rev-parse", "HEAD"]);
+    git(path, &["commit", "-q", "--allow-empty", "-m", "local"]);
+    assert_eq!(act(path, json!({"op":"push"}))["code"], "push_rejected");
+    assert_eq!(git(remote.path(), &["rev-parse", "main"]), elsewhere);
 }
