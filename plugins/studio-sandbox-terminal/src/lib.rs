@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 const SHELL: &str = "shell";
 const PERMISSIONS: &str = "permissions";
 const EDIT_TOOLS: [&str; 2] = ["edit_file", "write_file"];
-const EDIT_REASON: &str = "Ask before edits is on, so the user decides on each file edit.";
+const EDIT_REASON: &str = "Ask before edits is on.";
 
 #[derive(Copy, Clone, Default, PartialEq, Eq, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -419,7 +419,8 @@ impl Terminal {
         if ask {
             ai::ToolPreExecutionOutcome::Ask(ai::ToolPreExecutionDecision {
                 value: input,
-                reason: "Run this command in the project's Studio sandbox.".into(),
+                reason: "It runs in Studio's sandbox and can change files only in this project."
+                    .into(),
             })
         } else {
             ai::ToolPreExecutionOutcome::Continue(input)
