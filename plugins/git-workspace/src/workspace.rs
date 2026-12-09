@@ -15,7 +15,9 @@ pub struct Workspace {
     pub branch: Option<String>,
     pub head: Option<String>,
     pub base: Option<String>,
+    pub base_branch: Option<String>,
     pub id: Option<String>,
+    pub linked_worktree: bool,
 }
 
 pub async fn dispatch(
@@ -53,6 +55,10 @@ fn managed_dir(primary: &str) -> Result<PathBuf, String> {
 
 fn base_ref(id: &str) -> String {
     format!("refs/mimir/workspaces/{id}/base")
+}
+
+fn base_branch_key(id: &str) -> String {
+    format!("mimir-workspace.{id}.baseBranch")
 }
 
 async fn rev(git: Git<'_>, cwd: &str, reference: &str) -> Result<Option<String>, String> {
@@ -130,7 +136,9 @@ pub async fn inspect(git: Git<'_>, cwd: &str) -> Result<Workspace, String> {
     }
     let root = line(&out.stdout)?;
     let entries = checkouts(git, cwd).await?;
-    let parent = managed_dir(&entries.first().ok_or("No Git checkout found")?.path).ok();
+    let primary = &entries.first().ok_or("No Git checkout found")?.path;
+    let parent = managed_dir(primary).ok();
+    let linked_worktree = primary != root;
     let row = entries
         .into_iter()
         .find(|r| r.path == root && !r.missing)
@@ -145,12 +153,25 @@ pub async fn inspect(git: Git<'_>, cwd: &str) -> Result<Workspace, String> {
         None => None,
     };
     let id = base.as_ref().and(candidate).map(String::from);
+    let base_branch = match &id {
+        Some(id) => {
+            let out = git
+                .run(cwd, &["config", "--get", &base_branch_key(id)], 1024)
+                .await?;
+            (out.code == 0)
+                .then(|| line(&out.stdout).map(String::from))
+                .transpose()?
+        }
+        None => None,
+    };
     Ok(Workspace {
         checkout: row.path,
         branch: row.branch,
         head: row.head,
         base,
+        base_branch,
         id,
+        linked_worktree,
     })
 }
 
@@ -194,6 +215,13 @@ async fn create(git: Git<'_>, cwd: &str, id: &str) -> Result<Workspace, String> 
             .run(cwd, &["update-ref", &reference, &source, ""], 4096)
             .await?;
         base = if claim.code == 0 {
+            let head = git
+                .run(cwd, &["symbolic-ref", "--quiet", "HEAD"], 1024)
+                .await?;
+            if let Some(branch) = line(&head.stdout)?.strip_prefix("refs/heads/") {
+                git.run(cwd, &["config", &base_branch_key(id), branch], 1024)
+                    .await?;
+            }
             Some(source)
         } else {
             rev(git, cwd, &reference).await?
@@ -281,6 +309,13 @@ mod tests {
             let workspace = create(git, cwd, "task-a").await.unwrap();
             assert_eq!(workspace.base.as_deref(), original["head"].as_str());
             assert_eq!(workspace.branch.as_deref(), Some("mimir/task-a"));
+            assert_eq!(
+                workspace.base_branch,
+                original["branch"].as_str().map(String::from)
+            );
+            assert!(workspace.linked_worktree);
+            assert_eq!(original["linked_worktree"], false);
+            assert_eq!(original["base_branch"], serde_json::Value::Null);
             assert!(!Path::new(&workspace.checkout).join("local").exists());
             command(
                 Path::new(&workspace.checkout),

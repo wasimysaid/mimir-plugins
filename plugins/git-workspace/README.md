@@ -8,7 +8,7 @@ Open a repository in Mimir and run `/git-workspace` to see the checkout, current
 /git-workspace {"op":"create","id":"fix-parser"}
 ```
 
-Start a new Mimir conversation in the returned `checkout`. Git creates branch `mimir/fix-parser` from the source checkout's committed HEAD. Local staged, unstaged and untracked changes stay in the original checkout. The workspace ID is local to the repository. Use the same ID to recover an existing worktree. The branch, checkout and starting commit persist after Mimir exits. Git holds the starting commit under `refs/mimir/workspaces/<id>/base`.
+Start a new Mimir conversation in the returned `checkout`. Git creates branch `mimir/fix-parser` from the source checkout's committed HEAD. Local staged, unstaged and untracked changes stay in the original checkout. The workspace ID is local to the repository. Use the same ID to recover an existing worktree. The branch, checkout and starting commit persist after Mimir exits. Git holds the starting commit under `refs/mimir/workspaces/<id>/base` and the source branch name in the repository setting `mimir-workspace.<id>.baseBranch`.
 
 ## Read changes
 
@@ -16,7 +16,7 @@ Send the following command tails to the new conversation. The return value is JS
 
 | Request | Result |
 | --- | --- |
-| `{"op":"inspect"}` | `checkout`, `branch`, `head`, `base` and workspace `id`. Detached HEAD has a null branch. |
+| `{"op":"inspect"}` | `checkout`, `branch`, `head`, `base`, `base_branch`, workspace `id`, and `linked_worktree`. Detached HEAD has a null branch. `base_branch` is the branch a plugin-created worktree started from, or null when it started from a detached HEAD or is not a plugin worktree. |
 | `{"op":"changes","comparison":"task"}` | Changed paths with status, rename source when available, added and deleted line counts, comparison base, totals for the whole listing, and next page offset. Pass `offset` to read the next page. |
 | `{"op":"patch","comparison":"task","path":"src/parser.rs"}` | A unified patch with its revision, or a `binary`, `too_large`, `unchanged` or `refresh_required` result. Include the row's `old_path` for a rename and `untracked: true` for an untracked file. |
 
