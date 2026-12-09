@@ -352,7 +352,7 @@ impl Terminal {
                 _ => {
                     return ai::ToolPreExecutionOutcome::Deny(ai::ToolPreExecutionDecision {
                         value: input,
-                        reason: "Studio could not check the terminal command.".into(),
+                        reason: "Studio could not check this command, so it did not run.".into(),
                     });
                 }
             },
@@ -398,11 +398,11 @@ impl ShellLaunch for Terminal {
         let runner = self
             .runner
             .as_ref()
-            .ok_or("Studio's terminal runner is unavailable.")?;
+            .ok_or("Studio's terminal runner is unavailable, so no shell command can run in this conversation.")?;
         let mode = self
             .permissions
             .take(&launch.tool_call_id, &launch.command)
-            .ok_or("The terminal command or its permissions changed. Submit it again.")?;
+            .ok_or("This command was not checked under the current terminal permissions. Run it again.")?;
         runner.launcher(mode, launch.mode).map(Some)
     }
 }

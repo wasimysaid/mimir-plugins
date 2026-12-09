@@ -11,7 +11,7 @@ This optional headless Mimir plugin applies Studio's permissions to a Coding con
 
 In Plan mode every command runs inside the OS sandbox with the project read-only, including under Full access. Build mode restores the selected permission.
 
-With Ask before edits (`"edits":"ask"`), every `edit_file` and `write_file` call waits for the user's approval. The approval details carry the tool's input, so a frontend can show the edit as a diff. If the user denies it, the model's tool result reads "Tool execution was not approved: Ask before edits is on, so the user decides on each file edit." The default, `"edits":"allow"`, passes every edit through unchanged.
+With Ask before edits (`"edits":"ask"`), every `edit_file` and `write_file` call waits for the user's approval. The approval details carry the tool's input, so a frontend can show the edit as a diff. If the user denies it, the model's tool result reads "The user denied this tool call." The default, `"edits":"allow"`, passes every edit through unchanged.
 
 `{"allow_edits_until_goal_ends":true}` lets edits through without asking while the session's current goal stays active. It needs an active goal. The plugin reads the goal phase whenever an edit arrives or the permissions are read, and ends the grant once that goal is paused, blocked, complete, cleared or replaced. Choosing an `edits` setting, or sending `false`, also ends it. Commands keep their terminal mode throughout.
 
