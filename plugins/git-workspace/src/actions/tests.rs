@@ -219,3 +219,69 @@ fn pull_requests_need_a_github_cli_remote() {
         "pull_request_unavailable"
     );
 }
+
+#[test]
+fn removing_a_worktree_refuses_uncommitted_changes_unless_discarded() {
+    let dir = TempDir::new().unwrap();
+    let source = dir.path().join("source");
+    fs::create_dir(&source).unwrap();
+    git(&source, &["init", "-q", "-b", "main"]);
+    git(
+        &source,
+        &[
+            "-c",
+            "user.name=F",
+            "-c",
+            "user.email=f@x",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "base",
+        ],
+    );
+    let create = |id: &str| {
+        let request = serde_json::from_value(json!({"op":"create","id":id})).unwrap();
+        let created = block_on(workspace::dispatch(
+            Git::default(),
+            source.to_str().unwrap(),
+            request,
+        ))
+        .unwrap();
+        Path::new(created["checkout"].as_str().unwrap()).to_owned()
+    };
+
+    let checkout = create("dirty");
+    fs::write(checkout.join("draft"), "unsaved\n").unwrap();
+    assert_eq!(
+        act(&source, json!({"op":"remove","id":"dirty"}))["code"],
+        "uncommitted_changes"
+    );
+    assert!(checkout.join("draft").exists());
+    let removed = act(&source, json!({"op":"remove","id":"dirty","discard":true}));
+    assert_eq!(
+        removed,
+        json!({"ok":true,"checkout":checkout.to_str().unwrap()})
+    );
+    assert!(!checkout.exists());
+    assert_eq!(
+        git(&source, &["branch", "--list", "mimir/dirty"]).trim(),
+        "mimir/dirty"
+    );
+
+    let clean = create("clean");
+    assert_eq!(
+        act(&source, json!({"op":"remove","id":"clean"}))["ok"],
+        true
+    );
+    assert!(!clean.exists());
+    assert_eq!(
+        act(&source, json!({"op":"remove","id":"clean"}))["ok"],
+        true,
+        "removal is idempotent"
+    );
+    assert_eq!(
+        act(&source, json!({"op":"remove","id":"../clean"}))["code"],
+        "invalid_request"
+    );
+}

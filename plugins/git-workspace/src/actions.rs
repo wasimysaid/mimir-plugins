@@ -22,6 +22,11 @@ pub enum Action {
         #[serde(default)]
         body: String,
     },
+    Remove {
+        id: String,
+        #[serde(default)]
+        discard: bool,
+    },
 }
 
 pub struct Failure {
@@ -58,6 +63,7 @@ pub async fn dispatch(git: Git<'_>, cwd: &str, action: Action) -> Value {
         Action::Amend { title, body } => commit(git, cwd, &title, &body, true).await,
         Action::Push {} => push(git, cwd).await,
         Action::PullRequest { title, body } => pull_request(git, cwd, &title, &body).await,
+        Action::Remove { id, discard } => remove(git, cwd, &id, discard).await,
     };
     match outcome {
         Ok(mut value) => {
@@ -421,6 +427,60 @@ async fn pull_request(git: Git<'_>, cwd: &str, title: &str, body: &str) -> Resul
         .rfind(|line| !line.trim().is_empty())
         .map(|line| line.trim().to_owned());
     Ok(json!({"url": url, "base": target.base}))
+}
+
+/// Removes a plugin-created worktree. Its branch and commits stay.
+async fn remove(git: Git<'_>, cwd: &str, id: &str, discard: bool) -> Result<Value, Failure> {
+    if !workspace::valid_id(id) {
+        return Err(Failure::new("invalid_request", "Unknown workspace ID."));
+    }
+    let entries = workspace::checkouts(git, cwd).await?;
+    let primary = &entries
+        .first()
+        .ok_or_else(|| Failure::new("failed", "No Git checkout found."))?
+        .path;
+    let path = workspace::managed_dir(primary)?.join(id);
+    let path = path
+        .to_str()
+        .ok_or_else(|| Failure::new("failed", "The worktree path is not UTF-8."))?;
+    let Some(entry) = entries.iter().find(|entry| entry.path == path) else {
+        return Ok(json!({"checkout": path}));
+    };
+    if workspace::rev(git, cwd, &workspace::base_ref(id))
+        .await?
+        .is_none()
+    {
+        return Err(Failure::new(
+            "not_a_workspace",
+            "This worktree was not created for a task.",
+        ));
+    }
+    if entry.locked {
+        return Err(Failure::new(
+            "locked",
+            "The worktree is locked. Unlock it with `git worktree unlock` first.",
+        ));
+    }
+    if !entry.missing && !discard && status(git, path).await?.changed {
+        return Err(Failure::new(
+            "uncommitted_changes",
+            "The worktree has uncommitted changes. Commit them first or choose to discard them.",
+        ));
+    }
+    let mut args = vec!["worktree", "remove"];
+    if discard {
+        args.push("--force");
+    }
+    args.extend(["--", path]);
+    let out = git.run(primary, &args, 8192).await?;
+    if out.code != 0 {
+        return Err(Failure::git(
+            "remove_failed",
+            "Git could not remove the worktree",
+            &out,
+        ));
+    }
+    Ok(json!({"checkout": path}))
 }
 
 #[cfg(test)]

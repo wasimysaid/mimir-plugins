@@ -47,18 +47,18 @@ For each note, keep the patch revision, the two inclusive one-based line numbers
 
 The result contains a `text` draft and `stale_count`. If the patch changed, the draft preserves the original excerpt and marks it as changed since review. Studio can let the user edit the draft and submit it through its regular prompt action. Requests and serialized results fit the Studio command transport's 16 KiB limit. Split larger reviews into smaller requests.
 
-## Commit changes
+## Commit, publish and remove
 
-These requests act on the invoking checkout. They are user actions: the plugin registers no model tool. Each result is `{"ok":true,...}` or `{"ok":false,"code":"...","message":"..."}`, where the message is plain language a frontend can show.
+Commit, amend, push and pull request act on the invoking checkout. Remove acts on a worktree of the same repository. These are user actions: the plugin registers no model tool. Each result is `{"ok":true,...}` or `{"ok":false,"code":"...","message":"..."}`, where the message is plain language a frontend can show.
 
 | Request | Result |
 | --- | --- |
 | `{"op":"capabilities"}` | Booleans for each action that would succeed now: `commit` (on a branch, with changes and no conflicts), `amend` (no other branch, tag, remote branch or workspace base holds the last commit, so no force-push is needed), `push` (on a branch with a push remote) and `pull_request` (see below). |
 | `{"op":"commit","title":"...","body":"..."}` | Stages every change, including untracked files, and commits. Returns `branch` and the new `head`. |
 | `{"op":"amend","title":"...","body":"..."}` | Stages every change and replaces the last commit and its message. |
-
 | `{"op":"push"}` | Pushes the branch to the same branch name on its push remote and sets the upstream when there is none. Returns `branch` and `remote`. It never forces: a remote with newer commits returns `push_rejected`. |
 | `{"op":"pull_request","title":"...","body":"..."}` | Opens a pull request from the pushed branch with the GitHub CLI and returns its `url` and `base`. Push first: a branch whose remote copy differs from HEAD returns `not_pushed`. |
+| `{"op":"remove","id":"fix-parser","discard":false}` | Removes the plugin-created worktree with that ID. It refuses with `uncommitted_changes` when the worktree has modified or untracked files, unless `discard` is true. Ignored files are removed with the worktree. The branch, its commits and the starting commit ref stay. Removing a worktree that no longer exists succeeds. |
 
 The push remote follows Git's `branch.<name>.pushRemote`, `remote.pushDefault` and `branch.<name>.remote` settings, then `origin`, then a repository's only remote. A pull request is available when `gh` is installed and signed in to the push remote's host, and the base is known: the branch a plugin worktree started from, otherwise the remote's default branch (`refs/remotes/<remote>/HEAD`). Commit hooks run as usual. A hook or Git failure returns `commit_failed` with Git's own message.
 

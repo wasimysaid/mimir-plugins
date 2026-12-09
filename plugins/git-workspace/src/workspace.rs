@@ -32,7 +32,7 @@ pub async fn dispatch(
     serde_json::to_value(workspace).map_err(|e| e.to_string())
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     (1..=64).contains(&id.len())
         && id.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
         && id
@@ -44,7 +44,7 @@ fn valid_id(id: &str) -> bool {
             && id.as_bytes()[3].is_ascii_digit())
 }
 
-fn managed_dir(primary: &str) -> Result<PathBuf, String> {
+pub(crate) fn managed_dir(primary: &str) -> Result<PathBuf, String> {
     let path = Path::new(primary);
     let name = path
         .file_name()
@@ -53,7 +53,7 @@ fn managed_dir(primary: &str) -> Result<PathBuf, String> {
     Ok(path.with_file_name(format!(".{name}.mimir-worktrees")))
 }
 
-fn base_ref(id: &str) -> String {
+pub(crate) fn base_ref(id: &str) -> String {
     format!("refs/mimir/workspaces/{id}/base")
 }
 
@@ -82,14 +82,15 @@ fn line(raw: &[u8]) -> Result<&str, String> {
         .map_err(|_| "Git returned a path that cannot be represented in UTF-8".into())
 }
 
-struct Checkout {
-    path: String,
+pub(crate) struct Checkout {
+    pub path: String,
     head: Option<String>,
     branch: Option<String>,
-    missing: bool,
+    pub missing: bool,
+    pub locked: bool,
 }
 
-async fn checkouts(git: Git<'_>, cwd: &str) -> Result<Vec<Checkout>, String> {
+pub(crate) async fn checkouts(git: Git<'_>, cwd: &str) -> Result<Vec<Checkout>, String> {
     let out = git
         .run(cwd, &["worktree", "list", "--porcelain", "-z"], 1024 * 1024)
         .await?;
@@ -113,6 +114,7 @@ async fn checkouts(git: Git<'_>, cwd: &str) -> Result<Vec<Checkout>, String> {
                 head: None,
                 branch: None,
                 missing: false,
+                locked: false,
             };
             for field in fields {
                 if let Some(oid) = field
@@ -124,6 +126,8 @@ async fn checkouts(git: Git<'_>, cwd: &str) -> Result<Vec<Checkout>, String> {
                     checkout.branch = Some(branch.into());
                 } else if field == "prunable" || field.starts_with("prunable ") {
                     checkout.missing = true;
+                } else if field == "locked" || field.starts_with("locked ") {
+                    checkout.locked = true;
                 }
             }
             Ok(checkout)
