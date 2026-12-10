@@ -310,12 +310,19 @@ async fn capabilities(git: Git<'_>, cwd: &str) -> Result<Value, Failure> {
         ),
         _ => (false, false, false),
     };
+    let commit = branch.is_some() && committable(git, cwd, &status).await?;
     Ok(json!({
-        "commit": branch.is_some() && status.changed,
+        "commit": commit,
         "amend": amend,
         "push": push,
         "pull_request": pull_request,
     }))
+}
+
+/// A pending merge needs a commit to record its second parent even when its
+/// tree equals HEAD and status lists no changes.
+async fn committable(git: Git<'_>, cwd: &str, status: &Status) -> Result<bool, Failure> {
+    Ok(status.changed || workspace::rev(git, cwd, "MERGE_HEAD").await?.is_some())
 }
 
 async fn commit(
@@ -342,7 +349,7 @@ async fn commit(
     if amend && let Some(reason) = not_amendable(git, cwd, &status, &branch).await? {
         return Err(Failure::new("not_amendable", reason));
     }
-    if !amend && !status.changed {
+    if !amend && !committable(git, cwd, &status).await? {
         return Err(Failure::new(
             "nothing_to_commit",
             "There are no changes to commit.",

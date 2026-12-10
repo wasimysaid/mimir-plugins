@@ -290,6 +290,38 @@ fn conflicts_and_operations_in_progress_say_what_blocks_a_commit() {
 }
 
 #[test]
+fn a_merge_resolved_to_the_current_tree_still_commits_both_parents() {
+    let dir = repo();
+    let path = dir.path();
+    git(path, &["checkout", "-qb", "side"]);
+    fs::write(path.join("tracked"), "side\n").unwrap();
+    git(path, &["commit", "-qam", "side"]);
+    git(path, &["checkout", "-q", "main"]);
+    fs::write(path.join("tracked"), "main\n").unwrap();
+    git(path, &["commit", "-qam", "main"]);
+    assert!(
+        !Command::new("git")
+            .current_dir(path)
+            .args(["merge", "-q", "side"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    git(path, &["checkout", "--ours", "tracked"]);
+    git(path, &["add", "tracked"]);
+
+    assert_eq!(act(path, json!({"op":"capabilities"}))["commit"], true);
+    let committed = act(path, json!({"op":"commit","title":"Merge side"}));
+    assert_eq!(committed["ok"], true, "{committed}");
+    assert_eq!(
+        git(path, &["rev-parse", "HEAD^2"]),
+        git(path, &["rev-parse", "side"])
+    );
+    assert_eq!(fs::read_to_string(path.join("tracked")).unwrap(), "main\n");
+}
+
+#[test]
 fn pull_requests_need_a_github_cli_remote() {
     for (url, repository) in [
         (
