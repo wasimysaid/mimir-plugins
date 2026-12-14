@@ -37,7 +37,7 @@ fn request(dir: &TempDir, body: Value) -> Value {
 }
 
 #[test]
-fn lists_renames_deletions_and_untracked_without_reading_contents() {
+fn lists_renames_deletions_and_untracked_files() {
     let dir = repo();
     let file = |name: &str| dir.path().join(name);
     fs::write(file("prior name"), "original content\n").unwrap();
@@ -53,9 +53,9 @@ fn lists_renames_deletions_and_untracked_without_reading_contents() {
     assert_eq!(
         changes["files"],
         json!([
-            {"path":"after name","old_path":"prior name","status":"renamed"},
-            {"path":"only local","status":"untracked"},
-            {"path":"to delete","status":"deleted"}
+            {"path":"after name","old_path":"prior name","status":"renamed","additions":0,"deletions":0},
+            {"path":"only local","status":"untracked","additions":1,"deletions":0},
+            {"path":"to delete","status":"deleted","additions":0,"deletions":1}
         ])
     );
     let rename = request(
@@ -73,38 +73,6 @@ fn lists_renames_deletions_and_untracked_without_reading_contents() {
         json!({"op":"patch","comparison":"uncommitted","path":"only local"}),
     );
     assert!(patch["text"].as_str().unwrap().contains("+hello"));
-}
-
-#[test]
-fn anchors_keep_the_reviewed_quote_after_an_editor_changes_it() {
-    let dir = repo();
-    let path = "example";
-    fs::write(dir.path().join(path), "original\n").unwrap();
-    run(dir.path(), &["add", "."]);
-    run(dir.path(), &["commit", "-qm", "base"]);
-    fs::write(dir.path().join(path), "last reviewed\n").unwrap();
-    let patch = request(
-        &dir,
-        json!({"op":"patch","comparison":"uncommitted","path":path}),
-    );
-    let line = patch["text"]
-        .as_str()
-        .unwrap()
-        .lines()
-        .position(|l| l == "+last reviewed")
-        .unwrap()
-        + 1;
-    let note = json!({"op":"feedback","comparison":"uncommitted","comments":[{
-        "path":path,"revision":patch["revision"],"start_line":line,"end_line":line,
-        "excerpt":"+last reviewed","comment":"Please revise this line."
-    }]});
-    let current = request(&dir, note.clone());
-    assert_eq!(current["stale_count"], 0);
-    fs::write(dir.path().join(path), "external change\n").unwrap();
-    let stale = request(&dir, note);
-    assert_eq!(stale["stale_count"], 1);
-    assert!(stale["text"].as_str().unwrap().contains("+last reviewed"));
-    assert!(!stale["text"].as_str().unwrap().contains("external change"));
 }
 
 #[test]
@@ -157,4 +125,93 @@ fn staged_deletion_and_untracked_replacement_can_be_reviewed_separately() {
         json!({"op":"patch","comparison":"uncommitted","path":"config","untracked":true}),
     );
     assert!(new["text"].as_str().unwrap().contains("+replacement"));
+}
+
+fn numstat(dir: &Path, base: &str) -> Vec<(String, Option<(u64, u64)>)> {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args(["diff", "--numstat", "-z", "--find-renames", base])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    let mut fields = text.split('\0').filter(|field| !field.is_empty());
+    let mut rows = Vec::new();
+    while let Some(field) = fields.next() {
+        let mut parts = field.splitn(3, '\t');
+        let added = parts.next().unwrap().parse().ok();
+        let deleted = parts.next().unwrap().parse().ok();
+        let mut path = parts.next().unwrap();
+        if path.is_empty() {
+            fields.next();
+            path = fields.next().unwrap();
+        }
+        rows.push((path.to_owned(), added.zip(deleted)));
+    }
+    rows
+}
+
+fn listed(changes: &Value) -> Vec<(String, Option<(u64, u64)>)> {
+    changes["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| {
+            let count = |key: &str| file[key].as_u64();
+            (
+                file["path"].as_str().unwrap().to_owned(),
+                count("additions").zip(count("deletions")),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn line_counts_match_git_numstat_for_both_comparisons() {
+    let dir = repo();
+    let file = |name: &str| dir.path().join(name);
+    fs::write(file("kept"), "one\ntwo\nthree\n").unwrap();
+    fs::write(file("moved"), "a\nb\nc\nd\ne\nf\n").unwrap();
+    fs::write(file("gone"), "x\ny\n").unwrap();
+    run(dir.path(), &["add", "."]);
+    run(dir.path(), &["commit", "-qm", "base"]);
+    let base = Command::new("git")
+        .current_dir(dir.path())
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap()
+        .stdout;
+    let base = std::str::from_utf8(&base).unwrap().trim();
+    fs::write(file("kept"), "one\n2\nthree\nfour").unwrap();
+    run(dir.path(), &["mv", "moved", "renamed"]);
+    fs::write(file("renamed"), "a\nb\nc\nd\ne\nF\n").unwrap();
+    fs::remove_file(file("gone")).unwrap();
+    fs::write(file("image"), [0, 159, 146, 150]).unwrap();
+    run(dir.path(), &["add", "."]);
+    run(dir.path(), &["commit", "-qm", "task"]);
+    fs::write(file("kept"), "one\n2\n").unwrap();
+    fs::write(file("new"), "fresh\nlines\nhere").unwrap();
+    fs::write(file("empty"), "").unwrap();
+    let untracked = [
+        ("empty".to_owned(), Some((0, 0))),
+        ("new".to_owned(), Some((3, 0))),
+    ];
+
+    for (since, totals) in [("HEAD", (3, 2)), (base, (5, 5))] {
+        let changes = block_on(changes(
+            Git::default(),
+            dir.path().to_str().unwrap(),
+            since,
+            0,
+        ))
+        .unwrap();
+        let mut expected = numstat(dir.path(), since);
+        expected.extend(untracked.clone());
+        expected.sort();
+        assert_eq!(listed(&changes), expected, "{since}");
+        assert_eq!(
+            (changes["additions"].as_u64(), changes["deletions"].as_u64()),
+            (Some(totals.0), Some(totals.1)),
+            "{since}"
+        );
+    }
 }

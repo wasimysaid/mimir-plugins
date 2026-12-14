@@ -1,13 +1,13 @@
 use crate::{Git, GitOutput, workspace};
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::fmt::Write;
 
 // Studio's command reply is a 16 KiB JSON document. Reserve room for metadata.
 const PAGE_BYTES: usize = 12 * 1024;
 const INDEX_BYTES: usize = 512 * 1024;
-const MAX_COMMENTS: usize = 12;
+const UNTRACKED_COUNT_LIMIT: usize = 200;
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -31,24 +31,6 @@ pub enum Request {
         #[serde(default)]
         untracked: bool,
     },
-    Feedback {
-        comparison: Comparison,
-        comments: Vec<Comment>,
-    },
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Comment {
-    path: String,
-    old_path: Option<String>,
-    #[serde(default)]
-    untracked: bool,
-    revision: String,
-    start_line: usize,
-    end_line: usize,
-    excerpt: String,
-    comment: String,
 }
 
 #[derive(Serialize, Debug, PartialEq)]
@@ -57,6 +39,9 @@ struct File<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     old_path: Option<&'a str>,
     status: &'static str,
+    /// Null for binary files and for files Git could not count.
+    additions: Option<u64>,
+    deletions: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -71,9 +56,7 @@ enum Patch {
 
 pub async fn dispatch(git: Git<'_>, cwd: &str, request: Request) -> Result<Value, String> {
     let comparison = match &request {
-        Request::Changes { comparison, .. }
-        | Request::Patch { comparison, .. }
-        | Request::Feedback { comparison, .. } => comparison,
+        Request::Changes { comparison, .. } | Request::Patch { comparison, .. } => comparison,
     };
     let workspace = workspace::inspect(git, cwd).await?;
     let root = &workspace.checkout;
@@ -109,7 +92,6 @@ pub async fn dispatch(git: Git<'_>, cwd: &str, request: Request) -> Result<Value
             result["base"] = json!(base);
             Ok(result)
         }
-        Request::Feedback { comments, .. } => feedback(git, root, &base, &comments).await,
     }
 }
 
@@ -130,10 +112,31 @@ fn utf8(field: &[u8]) -> Result<&str, String> {
     std::str::from_utf8(field).map_err(|_| "This repository contains a non-UTF-8 path.".into())
 }
 
+type Lines = Option<(u64, u64)>;
+
+fn counts(field: &[u8]) -> Result<(Lines, &[u8]), String> {
+    let mut parts = field.splitn(3, |b| *b == b'\t');
+    let mut number = || {
+        let part = parts.next().ok_or("Incomplete Git line count.")?;
+        Ok::<_, String>(utf8(part)?.parse::<u64>().ok())
+    };
+    let (additions, deletions) = (number()?, number()?);
+    let path = parts.next().ok_or("Incomplete Git line count.")?;
+    Ok((additions.zip(deletions), path))
+}
+
+/// Parses `git diff --raw --numstat -z`: every raw record, then every count.
 fn tracked_records(bytes: &[u8]) -> Result<Vec<File<'_>>, String> {
-    let mut fields = bytes.split(|b| *b == 0).filter(|field| !field.is_empty());
+    let mut fields = bytes
+        .split(|b| *b == 0)
+        .filter(|field| !field.is_empty())
+        .peekable();
     let mut files = Vec::new();
-    while let Some(status) = fields.next() {
+    while let Some(header) = fields.next_if(|field| field.first() == Some(&b':')) {
+        let status = header
+            .rsplit(|b| *b == b' ')
+            .next()
+            .ok_or("Incomplete Git file record.")?;
         let mut path = utf8(fields.next().ok_or("Incomplete Git file record.")?)?;
         let mut old_path = None;
         let status = match status.first() {
@@ -157,9 +160,50 @@ fn tracked_records(bytes: &[u8]) -> Result<Vec<File<'_>>, String> {
             path,
             old_path,
             status,
+            additions: None,
+            deletions: None,
         });
     }
+    let mut counted = std::collections::HashMap::new();
+    while let Some(field) = fields.next() {
+        let (lines, mut path) = counts(field)?;
+        if path.is_empty() {
+            fields.next();
+            path = fields.next().ok_or("Incomplete Git rename count.")?;
+        }
+        counted.insert(utf8(path)?, lines);
+    }
+    for file in &mut files {
+        let lines = counted.get(file.path).copied().flatten();
+        file.additions = lines.map(|(added, _)| added);
+        file.deletions = lines.map(|(_, deleted)| deleted);
+    }
     Ok(files)
+}
+
+async fn untracked_counts(git: Git<'_>, root: &str, path: &str) -> Lines {
+    let out = git
+        .run(
+            root,
+            &[
+                "diff",
+                "--no-index",
+                "--numstat",
+                "-z",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--",
+                "/dev/null",
+                path,
+            ],
+            4096,
+        )
+        .await
+        .ok()?;
+    if !matches!(out.code, 0 | 1) || out.truncated {
+        return None;
+    }
+    counts(out.stdout.split(|b| *b == 0).next()?).ok()?.0
 }
 
 async fn changes(git: Git<'_>, root: &str, base: &str, offset: usize) -> Result<Value, String> {
@@ -168,7 +212,8 @@ async fn changes(git: Git<'_>, root: &str, base: &str, offset: usize) -> Result<
             root,
             &[
                 "diff",
-                "--name-status",
+                "--raw",
+                "--numstat",
                 "-z",
                 "--find-renames",
                 "--no-ext-diff",
@@ -189,14 +234,38 @@ async fn changes(git: Git<'_>, root: &str, base: &str, offset: usize) -> Result<
         .await?,
     )?;
     let mut files = tracked_records(&tracked)?;
-    for raw in others.split(|b| *b == 0).filter(|field| !field.is_empty()) {
+    let untracked = others
+        .split(|b| *b == 0)
+        .filter(|field| !field.is_empty())
+        .map(utf8)
+        .collect::<Result<Vec<_>, _>>()?;
+    // Counting an untracked file takes one Git process each, so a large
+    // listing reports unknown totals instead.
+    let counted = untracked.len() <= UNTRACKED_COUNT_LIMIT;
+    let lines: Vec<Lines> = if counted {
+        futures::stream::iter(&untracked)
+            .map(|path| untracked_counts(git, root, path))
+            .buffered(16)
+            .collect()
+            .await
+    } else {
+        Vec::new()
+    };
+    for (index, path) in untracked.into_iter().enumerate() {
+        let lines = lines.get(index).copied().flatten();
         files.push(File {
-            path: utf8(raw)?,
+            path,
             old_path: None,
             status: "untracked",
+            additions: lines.map(|(added, _)| added),
+            deletions: lines.map(|(_, deleted)| deleted),
         });
     }
     files.sort_by(|a, b| (a.path, a.status).cmp(&(b.path, b.status)));
+    let total = |pick: fn(&File) -> Option<u64>| {
+        counted.then(|| files.iter().filter_map(pick).sum::<u64>())
+    };
+    let (additions, deletions) = (total(|f| f.additions), total(|f| f.deletions));
     let mut page = Vec::new();
     let mut size = 0;
     for file in files.iter().skip(offset).take(100) {
@@ -211,9 +280,14 @@ async fn changes(git: Git<'_>, root: &str, base: &str, offset: usize) -> Result<
         page.push(file);
     }
     let next = offset.saturating_add(page.len());
-    Ok(
-        json!({"files":page, "base":base, "total":files.len(), "next_offset":(next < files.len()).then_some(next)}),
-    )
+    Ok(json!({
+        "files": page,
+        "base": base,
+        "total": files.len(),
+        "additions": additions,
+        "deletions": deletions,
+        "next_offset": (next < files.len()).then_some(next),
+    }))
 }
 
 fn validate_path(path: &str) -> Result<(), String> {
@@ -354,84 +428,6 @@ async fn patch(
         revision: format!("{:x}", hash.finalize()),
         text: text.to_owned(),
     })
-}
-
-async fn feedback(
-    git: Git<'_>,
-    root: &str,
-    base: &str,
-    comments: &[Comment],
-) -> Result<Value, String> {
-    if comments.is_empty() || comments.len() > MAX_COMMENTS {
-        return Err("Select 1 to 12 diff comments.".into());
-    }
-    let mut text = String::from(
-        "Please address these review comments. Line numbers refer to the quoted unified patch.\n",
-    );
-    let mut stale_count = 0;
-    let mut patches = std::collections::HashMap::new();
-    for note in comments {
-        if note.comment.trim().is_empty()
-            || note.revision.len() != 64
-            || !note.revision.bytes().all(|b| b.is_ascii_hexdigit())
-            || note.start_line == 0
-            || note.end_line < note.start_line
-            || note.excerpt.is_empty()
-            || note.end_line - note.start_line != note.excerpt.split('\n').count() - 1
-        {
-            return Err("Invalid review comment or line range.".into());
-        }
-        let key = (note.path.as_str(), note.old_path.as_deref(), note.untracked);
-        let current = match patches.entry(key) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(patch(git, root, base, key.0, key.1, key.2).await?)
-            }
-        };
-        let fresh = match current {
-            Patch::Text { revision, text } if *revision == note.revision => {
-                let lines: Vec<_> = text.split('\n').collect();
-                let selected = lines
-                    .get(note.start_line - 1..note.end_line)
-                    .ok_or("Selection is outside the patch.")?;
-                if selected.join("\n") != note.excerpt
-                    || !lines[..note.start_line]
-                        .iter()
-                        .any(|l| l.starts_with("@@ "))
-                    || !selected
-                        .iter()
-                        .all(|l| matches!(l.as_bytes().first(), Some(b' ' | b'+' | b'-')))
-                {
-                    return Err("Select content lines from the displayed hunk.".into());
-                }
-                true
-            }
-            _ => false,
-        };
-        let state = if fresh {
-            ""
-        } else {
-            stale_count += 1;
-            " (changed since review)"
-        };
-        write!(
-            text,
-            "\n{} [patch lines {}-{}, revision {}]{}\n{}\nComment: {}\n",
-            note.path,
-            note.start_line,
-            note.end_line,
-            note.revision,
-            state,
-            note.excerpt,
-            note.comment
-        )
-        .unwrap();
-    }
-    let result = json!({"text": text,"stale_count":stale_count});
-    if result.to_string().len() > PAGE_BYTES {
-        return Err("Shorten the review excerpts or comments.".into());
-    }
-    Ok(result)
 }
 
 #[cfg(test)]

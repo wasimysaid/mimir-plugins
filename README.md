@@ -19,7 +19,8 @@ The only editable SDK source is in the [Mimir repository](https://github.com/was
 These examples declare an exact SDK version. For unpublished development, use
 Cargo's explicit package override to an **extracted `.crate` artifact**, not a
 vendored SDK or host implementation dependencies. No crates.io publication is
-required. Treat the extraction as read-only; make SDK changes in Mimir and package
+required. One SDK version can carry different WIT contracts, so package from the
+Mimir commit a plugin's README names. Treat the extraction as read-only; make SDK changes in Mimir and package
 again.
 
 From this repository's root, package a matching Mimir checkout (Rust, Python 3.11+

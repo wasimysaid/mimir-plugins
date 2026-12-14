@@ -1,25 +1,29 @@
 # Studio sandbox terminal
 
-This optional headless Mimir plugin gives each Studio Coding conversation a foreground `shell` tool in its checkout. Studio owns its terminal policy and launches its commands. Mimir owns the approval question, streams stdout and stderr, and cancels the process on Stop.
+This optional headless Mimir plugin applies Studio's permissions to a Coding conversation. It keeps Mimir's native `shell` tool and starts each of its runs through Studio's sandbox launcher, so commands keep native sessions, `inspect`, `terminate`, `timeout_seconds` and cleanup. It can also ask before native file edits.
 
 | Studio permission | Terminal behavior |
 | --- | --- |
-| Ask for approval (`ask`) | Ask for each command, then execute inside the OS sandbox. |
+| Ask for approval (`ask`) | Ask for each command unless Studio's check allows it, as it does for the project's always-allowed commands. Execute inside the OS sandbox. |
 | Approve for me (`auto`, default) | Ask when Studio classifies the command as risky. Execute inside the OS sandbox. |
 | Run automatically (`off`) | Execute without asking. Require the OS sandbox. |
 | Full access (`full`) | Execute without asking and outside the OS sandbox. |
 
-The terminal runs in Mimir Build mode. In Plan mode use the read-only project tools. Choosing Full access does not change the session from Plan to Build.
+In Plan mode every command runs inside the OS sandbox with the project read-only, including under Full access. Build mode restores the selected permission. The plugin asks only in Ask and Approve for me, whose runs always start in the sandbox, so an approval's reason reads `It runs in Studio's sandbox.` Approving a command does not widen the sandbox: a command that writes outside the project fails with `Read-only file system`, and what it writes to `/tmp` goes to the sandbox's private `/tmp`, which ends with the run.
 
-The permission mode belongs to the live session activation. Closing and reopening that activation resets the mode to `auto`. A browser refresh attached to the same live session preserves it. The human command `/terminal-permissions` reads or sets the mode while the session is idle. The read-only `/terminal-permissions-status` also works during a run. Both display the effective mode as plain text.
+With Ask before edits (`"edits":"ask"`), every `edit_file` and `write_file` call waits for the user's approval. The approval details carry the tool's input, so a frontend can show the edit as a diff. If the user denies it, the model's tool result reads "The user denied this tool call." The default, `"edits":"allow"`, passes every edit through unchanged.
 
-Install the plugin in the agent directory for a local, single-owner Studio. Headless Mimir sessions that share the directory also load it. Without Studio's trusted helper, the replacement refuses shell calls and omits its permission commands. The TUI, native file tools and other plugins keep their own policies.
+`{"allow_edits_until_goal_ends":true}` lets edits through without asking while the session's current goal stays active. It needs an active goal. The plugin reads the goal phase whenever an edit arrives or the permissions are read, and ends the grant once that goal is paused, blocked, complete, cleared or replaced. Choosing an `edits` setting, or sending `false`, also ends it. Commands keep their terminal mode throughout.
 
-Studio supplies the absolute helper filename in `UNSLOTH_CODING_SANDBOX_RUNNER` and the interpreter in `UNSLOTH_CODING_SANDBOX_PYTHON`. The plugin invokes `python -I HELPER MODE check|run` with the command on stdin as JSON. An `auto check` returns exit code 0 to run, 10 to ask, or another code to deny. A check produces no tool output. Each execution runs in the conversation checkout for up to 120 seconds and retains up to 32 KiB per output stream.
+The plugin saves a session's permissions in its global plugin state under the session's ID, so reopening the session restores them, also after Mimir restarts. Full access is restored too; Studio's runner still allows it only for the owner. A session with no choice of its own gets `auto` and `allow`, and choosing those defaults again deletes its entry. An edit grant is restored only while its goal is still active, and deleting a session leaves its entry behind. A change takes effect at once even when it cannot be saved. When a session's saved permissions cannot be read, or a change cannot be saved, the next reply of the permissions command carries a `notice` sentence for the person, once; a session whose permissions cannot be read uses the defaults. The human command `/permissions` reads the permissions with an empty argument and changes them with a JSON argument such as `{"terminal":"ask"}` or `{"edits":"ask"}`, including during a run. A change applies to the next tool call: a command admitted under the previous mode is refused at launch and must be submitted again. The command displays the effective permissions as JSON, for example `{"allow_edits_until_goal_ends":false,"edits":"allow","terminal":"auto"}`.
+
+Install the plugin in the agent directory for a local, single-owner Studio. Headless Mimir sessions that share the directory also load it. Without Studio's trusted helper, every shell run is refused and the permissions command is omitted. Activation fails only when the plugin cannot register its interceptors. Without them Mimir would start shell commands directly, so a failure to add the permissions command or to identify the session leaves the plugin active and confining commands, with the defaults in force. The TUI and other plugins keep their own policies.
+
+Studio supplies the absolute helper filename in `UNSLOTH_CODING_SANDBOX_RUNNER` and the interpreter in `UNSLOTH_CODING_SANDBOX_PYTHON`. Before a run, `ask` and `auto` invoke `python -I HELPER MODE check` in the conversation's checkout with `{"command":"..."}` on stdin. Exit code 0 runs the command and 10 asks. Any other exit asks in `ask` and denies in `auto`. Each admitted run then starts as `python -I HELPER MODE exec build|plan CHECKOUT` followed by the shell's argv, under Mimir's shell launcher contract. A run whose admission is missing, or whose terminal mode changed since, is refused with a reason the model reads. Subagents share the same interception, so their runs follow the same permissions.
 
 ## Build and install
 
-Use the [packaged SDK setup](../../README.md#packaged-sdk-setup) for SDK 0.16.0, then run these commands from the repository root. Set `MIMIR_CODING_AGENT_DIR` to Studio's agent directory before installing.
+Package SDK 0.17.0 from Mimir commit `b3c49f44` with the [packaged SDK setup](../../README.md#packaged-sdk-setup), then run these commands from the repository root. Set `MIMIR_CODING_AGENT_DIR` to Studio's agent directory before installing.
 
 ```sh
 cargo build --locked --target wasm32-wasip2 --release --manifest-path plugins/studio-sandbox-terminal/Cargo.toml
@@ -29,4 +33,4 @@ cp plugins/studio-sandbox-terminal/target/wasm32-wasip2/release/mimir_studio_san
 mimir plugin install target/studio-sandbox-terminal-package
 ```
 
-Reopen the Coding conversation to attach its new tool catalog.
+Reopen the Coding conversation to load the new version.

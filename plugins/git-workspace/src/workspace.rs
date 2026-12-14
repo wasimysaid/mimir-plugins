@@ -15,7 +15,9 @@ pub struct Workspace {
     pub branch: Option<String>,
     pub head: Option<String>,
     pub base: Option<String>,
+    pub base_branch: Option<String>,
     pub id: Option<String>,
+    pub linked_worktree: bool,
 }
 
 pub async fn dispatch(
@@ -30,7 +32,7 @@ pub async fn dispatch(
     serde_json::to_value(workspace).map_err(|e| e.to_string())
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     (1..=64).contains(&id.len())
         && id.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
         && id
@@ -42,7 +44,7 @@ fn valid_id(id: &str) -> bool {
             && id.as_bytes()[3].is_ascii_digit())
 }
 
-fn managed_dir(primary: &str) -> Result<PathBuf, String> {
+pub(crate) fn managed_dir(primary: &str) -> Result<PathBuf, String> {
     let path = Path::new(primary);
     let name = path
         .file_name()
@@ -51,11 +53,19 @@ fn managed_dir(primary: &str) -> Result<PathBuf, String> {
     Ok(path.with_file_name(format!(".{name}.mimir-worktrees")))
 }
 
-fn base_ref(id: &str) -> String {
+pub(crate) fn base_ref(id: &str) -> String {
     format!("refs/mimir/workspaces/{id}/base")
 }
 
-async fn rev(git: Git<'_>, cwd: &str, reference: &str) -> Result<Option<String>, String> {
+fn base_branch_key(id: &str) -> String {
+    format!("mimir-workspace.{id}.baseBranch")
+}
+
+pub(crate) async fn rev(
+    git: Git<'_>,
+    cwd: &str,
+    reference: &str,
+) -> Result<Option<String>, String> {
     let out = git
         .run(cwd, &["rev-parse", "--verify", "--quiet", reference], 1024)
         .await?;
@@ -72,14 +82,15 @@ fn line(raw: &[u8]) -> Result<&str, String> {
         .map_err(|_| "Git returned a path that cannot be represented in UTF-8".into())
 }
 
-struct Checkout {
-    path: String,
-    head: Option<String>,
-    branch: Option<String>,
-    missing: bool,
+pub(crate) struct Checkout {
+    pub path: String,
+    pub head: Option<String>,
+    pub branch: Option<String>,
+    pub missing: bool,
+    pub locked: bool,
 }
 
-async fn checkouts(git: Git<'_>, cwd: &str) -> Result<Vec<Checkout>, String> {
+pub(crate) async fn checkouts(git: Git<'_>, cwd: &str) -> Result<Vec<Checkout>, String> {
     let out = git
         .run(cwd, &["worktree", "list", "--porcelain", "-z"], 1024 * 1024)
         .await?;
@@ -103,6 +114,7 @@ async fn checkouts(git: Git<'_>, cwd: &str) -> Result<Vec<Checkout>, String> {
                 head: None,
                 branch: None,
                 missing: false,
+                locked: false,
             };
             for field in fields {
                 if let Some(oid) = field
@@ -114,6 +126,8 @@ async fn checkouts(git: Git<'_>, cwd: &str) -> Result<Vec<Checkout>, String> {
                     checkout.branch = Some(branch.into());
                 } else if field == "prunable" || field.starts_with("prunable ") {
                     checkout.missing = true;
+                } else if field == "locked" || field.starts_with("locked ") {
+                    checkout.locked = true;
                 }
             }
             Ok(checkout)
@@ -130,7 +144,9 @@ pub async fn inspect(git: Git<'_>, cwd: &str) -> Result<Workspace, String> {
     }
     let root = line(&out.stdout)?;
     let entries = checkouts(git, cwd).await?;
-    let parent = managed_dir(&entries.first().ok_or("No Git checkout found")?.path).ok();
+    let primary = &entries.first().ok_or("No Git checkout found")?.path;
+    let parent = managed_dir(primary).ok();
+    let linked_worktree = primary != root;
     let row = entries
         .into_iter()
         .find(|r| r.path == root && !r.missing)
@@ -145,12 +161,25 @@ pub async fn inspect(git: Git<'_>, cwd: &str) -> Result<Workspace, String> {
         None => None,
     };
     let id = base.as_ref().and(candidate).map(String::from);
+    let base_branch = match &id {
+        Some(id) => {
+            let out = git
+                .run(cwd, &["config", "--get", &base_branch_key(id)], 1024)
+                .await?;
+            (out.code == 0)
+                .then(|| line(&out.stdout).map(String::from))
+                .transpose()?
+        }
+        None => None,
+    };
     Ok(Workspace {
         checkout: row.path,
         branch: row.branch,
         head: row.head,
         base,
+        base_branch,
         id,
+        linked_worktree,
     })
 }
 
@@ -191,9 +220,16 @@ async fn create(git: Git<'_>, cwd: &str, id: &str) -> Result<Workspace, String> 
         // An empty old value makes the first creation win even when two callers
         // observe different commits. On retry, always use the retained base.
         let claim = git
-            .run(cwd, &["update-ref", &reference, &source, ""], 4096)
+            .act(cwd, &["update-ref", &reference, &source, ""], 4096)
             .await?;
         base = if claim.code == 0 {
+            let head = git
+                .run(cwd, &["symbolic-ref", "--quiet", "HEAD"], 1024)
+                .await?;
+            if let Some(branch) = line(&head.stdout)?.strip_prefix("refs/heads/") {
+                git.act(cwd, &["config", &base_branch_key(id), branch], 1024)
+                    .await?;
+            }
             Some(source)
         } else {
             rev(git, cwd, &reference).await?
@@ -212,7 +248,7 @@ async fn create(git: Git<'_>, cwd: &str, id: &str) -> Result<Workspace, String> 
                     .into(),
             ),
         };
-    let out = git.run(cwd, &args, 8192).await?;
+    let out = git.act(cwd, &args, 8192).await?;
     if out.code != 0
         && !checkouts(git, cwd)
             .await?
@@ -281,6 +317,13 @@ mod tests {
             let workspace = create(git, cwd, "task-a").await.unwrap();
             assert_eq!(workspace.base.as_deref(), original["head"].as_str());
             assert_eq!(workspace.branch.as_deref(), Some("mimir/task-a"));
+            assert_eq!(
+                workspace.base_branch,
+                original["branch"].as_str().map(String::from)
+            );
+            assert!(workspace.linked_worktree);
+            assert_eq!(original["linked_worktree"], false);
+            assert_eq!(original["base_branch"], serde_json::Value::Null);
             assert!(!Path::new(&workspace.checkout).join("local").exists());
             command(
                 Path::new(&workspace.checkout),

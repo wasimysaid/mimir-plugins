@@ -33,6 +33,7 @@ There are no compatibility adapters for breaking contracts.
 | context/private replay | Plugin State |
 | observed status/UI | Session Observations and the TUI Broker |
 | approval | the host's existing approval interaction |
+| confined shell commands | the native `shell` with a `shell-launch` launcher |
 
 ## Providers
 
@@ -84,6 +85,21 @@ identity, enforces cancellation/deadline and payload bounds, and forwards update
 through the same TUI, ACP, headless, and Session Observation path as native tools.
 Updates are presentation-only; the callback's final `ToolResult` remains the
 only authoritative model-visible result.
+
+## Confine shell commands
+
+Keep the native `shell` tool and change how its runs start. Register an
+`agent_interception` listener at `Point::ShellLaunch` and export `ShellLaunch`
+with `export!(Plugin, shell_launch)`. For each run, return `None` to start the
+command directly, a launcher program and its arguments to wrap it, or `Err` to
+refuse it with a reason the model reads. Mimir appends the shell's own argv to the
+launcher's and keeps owning the process: output, sessions, `inspect`,
+`terminate`, timeouts and cleanup stay native. The launcher contract (stdin,
+writable paths, lifetime) is in the SDK README.
+
+Pair it with a `ToolPreExecution` interceptor when a run needs approval first, and
+admit each launch by its tool call ID. [`plugins/studio-sandbox-terminal`](../plugins/studio-sandbox-terminal/README.md)
+asks and admits in the interceptor and wraps every admitted run in an OS sandbox.
 
 ## Native composer
 
