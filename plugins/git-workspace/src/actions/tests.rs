@@ -41,6 +41,25 @@ fn act(dir: &Path, request: Value) -> Value {
 }
 
 #[test]
+fn a_missing_committer_keeps_the_existing_index() {
+    let dir = repo();
+    let path = dir.path();
+    fs::write(path.join("tracked"), "staged\n").unwrap();
+    git(path, &["add", "tracked"]);
+    fs::write(path.join("tracked"), "unstaged\n").unwrap();
+    fs::write(path.join("added"), "untracked\n").unwrap();
+    let index = git(path, &["write-tree"]);
+    git(path, &["config", "user.name", ""]);
+    git(path, &["config", "user.useConfigOnly", "true"]);
+    for op in ["commit", "amend"] {
+        let result = act(path, json!({"op":op,"title":"Test"}));
+        assert_eq!(result["code"], "commit_failed", "{result}");
+        assert_eq!(git(path, &["write-tree"]), index);
+        assert!(result["message"].as_str().unwrap().contains("user.name"));
+    }
+}
+
+#[test]
 fn commit_and_amend_record_every_change_in_the_log() {
     let dir = repo();
     let path = dir.path();

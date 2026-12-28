@@ -355,6 +355,14 @@ async fn commit(
             "There are no changes to commit.",
         ));
     }
+    // Let Git resolve the identity before replacing any partial staging.
+    let ident = git.act(cwd, &["var", "GIT_COMMITTER_IDENT"], 0).await?;
+    if ident.code != 0 {
+        return Err(Failure::new(
+            "commit_failed",
+            "Git could not identify the committer. Check user.name and user.email for this repository.",
+        ));
+    }
     let add = git.act(cwd, &["add", "--all"], 8192).await?;
     if add.code != 0 {
         return Err(Failure::git(

@@ -35,6 +35,8 @@ impl Git<'_> {
         let out = std::process::Command::new(program)
             .args(args)
             .current_dir(cwd)
+            // Let each fixture's Git config determine the committer's name.
+            .env_remove("GIT_COMMITTER_NAME")
             .output()
             .map_err(|error| error.to_string())?;
         let truncated = out.stdout.len() > limit || out.stderr.len() > limit;
