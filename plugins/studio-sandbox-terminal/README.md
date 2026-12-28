@@ -23,7 +23,7 @@ Studio supplies the absolute helper filename in `UNSLOTH_CODING_SANDBOX_RUNNER` 
 
 ## Build and install
 
-Package SDK 0.17.0 from Mimir commit `b3c49f44` with the [packaged SDK setup](../../README.md#packaged-sdk-setup), then run these commands from the repository root. Set `MIMIR_CODING_AGENT_DIR` to Studio's agent directory before installing.
+Package SDK 0.18.0 from the [Studio runtime](https://github.com/wasimysaid/unsloth/tree/c6feff83a56e6309821c5e38513109da3c4d8767/mimir) (set `MIMIR` to its `mimir/` directory) with the [packaged SDK setup](../../README.md#packaged-sdk-setup), then run these commands from the repository root. Set `MIMIR_CODING_AGENT_DIR` to Studio's agent directory before installing.
 
 ```sh
 cargo build --locked --target wasm32-wasip2 --release --manifest-path plugins/studio-sandbox-terminal/Cargo.toml
